@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -96,8 +97,10 @@ def verify_tracked_file(client, root, relative_path, binary=False):
     require(actual == expected, f"Source file {relative_path} differs from the trusted commit, even if git status hides it.")
 
 
-def verify_checkout(client, commit):
-    require(client.git("branch", "--show-current") == "main", "Check out main before publishing.")
+def verify_checkout(client, commit, *, allow_detached=False):
+    branch = client.git("branch", "--show-current")
+    require(branch == "main" or (allow_detached and branch == ""),
+            "Check out the release commit detached or on main." if allow_detached else "Check out main before publishing.")
     require(client.git("rev-parse", "HEAD") == commit, "The checkout does not match the requested full commit SHA.")
     require(not client.git("status", "--porcelain", "--untracked-files=all"), "The checkout must be clean, including untracked source files.")
     origin = client.git("remote", "get-url", "origin")
@@ -106,14 +109,21 @@ def verify_checkout(client, commit):
     require(origin in allowed, "origin must point directly to the intended GitHub repository.")
 
 
-def verify_main_and_immutability(client, commit):
+def verify_main_and_immutability(client, commit, *, allow_first_parent=False):
     repository = client.api("GET", f"repos/{REPOSITORY}")
     require(repository.get("full_name") == REPOSITORY and repository.get("default_branch") == "main",
             "The repository identity or default branch does not match the release policy.")
     require(repository.get("permissions", {}).get("admin") is True, "Repository administrator access is required.")
     branch = client.api("GET", f"repos/{REPOSITORY}/branches/main")
     require(branch.get("protected") is True, "main must be protected before publishing.")
-    require(branch.get("commit", {}).get("sha") == commit, "main has moved; review and build its current commit before publishing.")
+    tip = branch.get("commit", {}).get("sha")
+    require(isinstance(tip, str) and re.fullmatch(r"[0-9a-f]{40}", tip), "GitHub returned an invalid main commit.")
+    if tip != commit:
+        require(allow_first_parent, "main has moved; review and build its current commit before publishing.")
+        # Only images of already published releases may use an older checkout.
+        # Anchor the local walk to GitHub's protected tip, never a local branch.
+        history = client.git("--no-replace-objects", "rev-list", "--first-parent", tip, "--").splitlines()
+        require(commit in history, "The release must be on protected main's first-parent history. Fetch the full history and retry.")
     # Administration:read is required. Disabled, unauthorized, and unreadable
     # responses must all fail before a draft can become public.
     immutable = client.api("GET", f"repos/{REPOSITORY}/immutable-releases")
@@ -238,6 +248,25 @@ def verify_assets(release, expected, complete):
     return seen
 
 
+def release_notes(archive_bytes, tag):
+    """Read only the requested version from the verified ZIP before creating a tag."""
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as archive:
+        changelog = archive.read("docs/CHANGELOG.md").decode("utf-8")
+    sections = re.split(r"(?m)(?=^# )", changelog)
+    matches = [section for section in sections if re.match(rf"^# {re.escape(tag)}(?:\s|$)", section)]
+    require(len(matches) == 1, f"Expected one heading for {tag} in docs/CHANGELOG.md.")
+    notes = matches[0].strip().removesuffix("\n---").rstrip()
+    require(notes.partition("\n")[2].strip(), f"Missing release notes for {tag} in docs/CHANGELOG.md.")
+    return f"{notes}\n\n[Full changelog](https://github.com/{REPOSITORY}/blob/{tag}/docs/CHANGELOG.md)"
+
+
+def verify_draft(release, tag, commit, owner):
+    require(release.get("draft") is True and release.get("prerelease") is False
+            and release.get("tag_name") == tag and release.get("target_commitish") == commit
+            and release.get("author", {}).get("login") == owner,
+            "Expected an owner-created stable draft for this tag and commit. Inspect the draft before retrying.")
+
+
 def publish(root, version, commit, artifacts, client=None, build=expected_artifacts, environ=None):
     environ = os.environ if environ is None else environ
     require(environ.get("GITHUB_ACTIONS", "").lower() != "true", "Publication is an owner-only local command, not a CI job.")
@@ -258,16 +287,16 @@ def publish(root, version, commit, artifacts, client=None, build=expected_artifa
     releases = [entry for entry in list_pages(client, f"repos/{REPOSITORY}/releases") if entry.get("tag_name") == tag]
     require(len(releases) <= 1, "Multiple releases claim this tag; resolve them manually.")
     release = releases[0] if releases else None
-    if release and not release.get("draft"):
-        require(release.get("immutable") is True, "This release is already published and mutable; leaving it unchanged.")
+    if release and release.get("draft") is False:
+        require(release.get("prerelease") is False and release.get("immutable") is True,
+                "Expected a published stable immutable release; leaving it unchanged.")
         require(actual_tag == commit, "The published release tag must exist at the verified commit.")
         verify_assets(release, expected, complete=True)
         return f"Verified existing immutable release {tag}; nothing changed."
     if release:
-        require(release.get("draft") is True and release.get("target_commitish") == commit
-                and release.get("author", {}).get("login") == user["login"],
-                "Only an owner-created draft targeting this exact SHA may be resumed.")
+        verify_draft(release, tag, commit, user["login"])
         verify_assets(release, expected, complete=False)
+    notes = release_notes(expected[f"homelab-vault-gen-{tag}.zip"], tag)
 
     # Everything above is read-only. Repeat live checks before the first mutation
     # and immediately before turning the draft into a public release.
@@ -279,33 +308,31 @@ def publish(root, version, commit, artifacts, client=None, build=expected_artifa
         client.api("POST", f"repos/{REPOSITORY}/git/refs", {"ref": f"refs/tags/{tag}", "sha": commit})
     verify_tag(client, tag, commit)
     if release is None:
-        with zipfile.ZipFile(Path(artifacts) / f"homelab-vault-gen-{tag}.zip") as archive:
-            notes = archive.read("docs/CHANGELOG.md").decode("utf-8")
         release = client.api("POST", f"repos/{REPOSITORY}/releases", {
             "tag_name": tag, "target_commitish": commit, "name": f"Homelab Vault {tag}",
             "body": notes, "draft": True, "prerelease": False,
         })
+        verify_draft(release, tag, commit, user["login"])
     release_id = release["id"]
     current = client.api("GET", f"repos/{REPOSITORY}/releases/{release_id}")
-    require(current.get("draft") is True and current.get("tag_name") == tag and current.get("target_commitish") == commit,
-            "The draft changed while preparing publication; inspect it before retrying.")
+    verify_draft(current, tag, commit, user["login"])
     uploaded = verify_assets(current, expected, complete=False)
     missing = sorted(set(expected) - uploaded)
     verify_tag(client, tag, commit)
     if missing:
         client.upload(tag, [Path(artifacts) / name for name in missing])
-    current = client.api("GET", f"repos/{REPOSITORY}/releases/{release_id}")
-    require(current.get("draft") is True and current.get("tag_name") == tag and current.get("target_commitish") == commit,
-            "The draft changed during upload; refusing publication.")
-    verify_assets(current, expected, complete=True)
     verify_checkout(client, commit)
     verify_main_and_immutability(client, commit)
     verify_tag_rules(client, root)
     verify_ci(client, commit)
     verify_tag(client, tag, commit)
+    current = client.api("GET", f"repos/{REPOSITORY}/releases/{release_id}")
+    verify_draft(current, tag, commit, user["login"])
+    verify_assets(current, expected, complete=True)
     result = client.api("PATCH", f"repos/{REPOSITORY}/releases/{release_id}", {"draft": False, "make_latest": "true"})
-    require(result.get("draft") is False and result.get("immutable") is True,
-            "Publication did not return an immutable release. Inspect GitHub immediately; do not replace its assets.")
+    require(result.get("tag_name") == tag and result.get("draft") is False
+            and result.get("prerelease") is False and result.get("immutable") is True,
+            "Publication did not return the expected stable immutable release. Inspect GitHub immediately before taking action.")
     verify_tag(client, tag, commit)
     verify_assets(result, expected, complete=True)
     return f"Published and verified immutable release: https://github.com/{REPOSITORY}/releases/tag/{tag}"

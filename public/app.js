@@ -5,6 +5,8 @@ const {
     DEFAULT_PATTERN,
     CONFIG_FRIENDLY_SYMS,
     getPasswordProfileCharsets,
+    needsPatternTemplate,
+    normalizeGenerationProfile,
     normalizeSymbolPool,
     prepareGenerationProfile
 } = VaultCore;
@@ -36,7 +38,6 @@ const el = {
     customClearTime: document.getElementById('custom-clear-time'),
     entropyText: document.getElementById('entropy-text'),
     strengthText: document.getElementById('strength-text'),
-    crackText: document.getElementById('crack-text'),
     entropyDetails: document.getElementById('entropy-details-text'),
     entropyBar: document.getElementById('entropy-bar'),
     tabPwd: document.getElementById('tab-pwd'),
@@ -123,6 +124,7 @@ let clearDeadline = 0;
 let countdownTimer = null;
 let bulkJob = null;
 let savedProfiles = [];
+let profilesInMemoryOnly = false;
 let profileImportRequest = 0;
 
 function hasSecureRandom() {
@@ -157,6 +159,9 @@ function wipeMemory() {
 }
 
 function cleanupQr() {
+    window.removeEventListener('resize', fitQr);
+    el.qrContainer.style.removeProperty('--qr-size');
+    el.qrContainer.style.removeProperty('--qr-border');
     el.qrContainer.replaceChildren();
     el.qrContainer.removeAttribute('title');
     el.qrModal.classList.remove('qr-expanded');
@@ -181,7 +186,6 @@ function resetMetrics() {
     el.entropyText.textContent = '— bits';
     el.strengthText.textContent = '—';
     el.strengthText.className = '';
-    el.crackText.textContent = 'Estimated offline crack time: —';
     el.poolInfo.textContent = '';
     el.entropyDetails.textContent = '';
     el.entropyBar.value = 0;
@@ -292,8 +296,8 @@ function wipeSecret() {
 }
 
 function readIntField(id, min, max, fallback) {
-    const value = Number.parseInt(document.getElementById(id).value, 10);
-    if (!Number.isFinite(value)) return fallback;
+    const value = document.getElementById(id).valueAsNumber;
+    if (!Number.isInteger(value)) return fallback;
     return Math.min(max, Math.max(min, value));
 }
 
@@ -301,12 +305,26 @@ function minimumField(field) {
     return document.getElementById(`password-min-${PASSWORD_MINIMUMS[field]}`);
 }
 
+function passwordMinimums() {
+    const minimums = {};
+    for (const field of Object.keys(PASSWORD_MINIMUMS)) {
+        const input = minimumField(field);
+        // Empty means Auto. An incomplete number also has an empty value, but must fail validation.
+        if (input.value !== '' || input.validity.badInput) minimums[field] = input.valueAsNumber;
+    }
+    return minimums;
+}
+
+function validMinimums() {
+    return Object.keys(PASSWORD_MINIMUMS).every((field) => minimumField(field).validity.valid);
+}
+
 function normalizeExclusions(value) {
     return [...new Set(value.replace(/[^\x21-\x7e]/g, ''))].join('');
 }
 
 function getPasswordOptions() {
-    const options = {
+    return {
         length: lengths.pwd,
         upper: document.getElementById('opt-upper').checked,
         lower: document.getElementById('opt-lower').checked,
@@ -314,13 +332,9 @@ function getPasswordOptions() {
         syms: document.getElementById('opt-syms').checked,
         ambig: document.getElementById('opt-ambig').checked,
         symbols: normalizeSymbolPool(el.symInput.value),
-        exclude: normalizeExclusions(el.passwordExclude.value)
+        exclude: normalizeExclusions(el.passwordExclude.value),
+        ...passwordMinimums()
     };
-    for (const field of Object.keys(PASSWORD_MINIMUMS)) {
-        const input = minimumField(field);
-        if (input.value !== '') options[field] = input.valueAsNumber;
-    }
-    return options;
 }
 
 function updateAllowedCharacters() {
@@ -517,38 +531,10 @@ async function bulkExport(format, csvAcknowledged = false) {
     }
 }
 
-function formatCrackTime(seconds) {
-    if (!Number.isFinite(seconds)) return 'longer than the age of the universe';
-    if (seconds < 1) return 'instant';
-
-    const minute = 60;
-    const hour = 3600;
-    const day = 86400;
-    const year = 31557600;
-    if (seconds < minute) return `${Math.round(seconds)} seconds`;
-    if (seconds < hour) return `${Math.round(seconds / minute)} minutes`;
-    if (seconds < day) return `${Math.round(seconds / hour)} hours`;
-    if (seconds < year) return `${Math.round(seconds / day)} days`;
-
-    const years = seconds / year;
-    if (years < 1000) return `${Math.round(years)} year${Math.round(years) === 1 ? '' : 's'}`;
-
-    const scales = [
-        [1e6, 1e3, 'thousand'],
-        [1e9, 1e6, 'million'],
-        [1e12, 1e9, 'billion'],
-        [1e15, 1e12, 'trillion']
-    ];
-    for (const [upperBound, divisor, name] of scales) {
-        if (years < upperBound) return `${(years / divisor).toFixed(1)} ${name} years`;
-    }
-    return `${years.toExponential(1)} years`;
-}
-
 function calculateEntropyAndStrength(prepared) {
     const { entropy, entropyDetails: details, maxLength, profile: { options } } = prepared;
     if (currentMode === 'pass') {
-        el.poolInfo.textContent = `${options.count.toLocaleString()} words from a ${details.wordListSize.toLocaleString()}-word list`;
+        el.poolInfo.textContent = `${options.count.toLocaleString()} words · ${details.wordListSize.toLocaleString()} eligible words`;
         el.entropyDetails.textContent = [
             `Words: ${details.wordBits.toFixed(2)} bits.`,
             `Random capitalization: ${details.capitalizationBits.toFixed(2)} bits.`,
@@ -591,7 +577,6 @@ function calculateEntropyAndStrength(prepared) {
     el.entropyText.textContent = `${Math.round(entropy)} bits`;
     el.strengthText.textContent = strength;
     el.strengthText.className = `strength-${classSuffix}`;
-    el.crackText.textContent = `Estimated average offline crack time at 100 billion guesses per second: ${formatCrackTime(averageSeconds)}`;
     el.entropyBar.value = Math.min(128, entropy);
     el.entropyBar.className = `entropy-${classSuffix}`;
 }
@@ -687,7 +672,7 @@ function applySymbolPreset() {
     const preset = el.symbolPreset.value;
     if (preset === 'default') el.symInput.value = DEFAULT_SYMS;
     if (preset === 'friendly') el.symInput.value = CONFIG_FRIENDLY_SYMS;
-    if (preset === 'custom') el.symInput.value = normalizeSymbolPool(el.symInput.value) || DEFAULT_SYMS;
+    if (preset === 'custom') el.symInput.value = normalizeSymbolPool(el.symInput.value);
     el.symInput.classList.toggle('hidden', preset !== 'custom');
 }
 
@@ -789,7 +774,7 @@ function collectSettings(includeNamedTemplate = false) {
         symbolPreset: el.symbolPreset.value,
         symPool: normalizeSymbolPool(el.symInput.value),
         passwordExclude: normalizeExclusions(el.passwordExclude.value),
-        passwordMinimums: Object.fromEntries(Object.keys(PASSWORD_MINIMUMS).map((field) => [field, minimumField(field).value])),
+        passwordMinimums: passwordMinimums(),
         passCaps: document.getElementById('opt-pass-caps').checked,
         passCapsRand: document.getElementById('opt-pass-caps-rand').checked,
         passNums: document.getElementById('opt-pass-nums').checked,
@@ -813,7 +798,7 @@ function collectSettings(includeNamedTemplate = false) {
 function saveSettings() {
     el.profileSelect.value = '';
     updateActionAvailability();
-    if (isParanoid()) return;
+    if (isParanoid() || !validMinimums()) return;
     try {
         localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(collectSettings()));
     } catch (error) {
@@ -884,7 +869,11 @@ function applySettings(saved, restorePattern = false) {
 
         el.passwordExclude.value = typeof saved.passwordExclude === 'string' ? normalizeExclusions(saved.passwordExclude) : '';
         for (const field of Object.keys(PASSWORD_MINIMUMS)) {
-            minimumField(field).value = readStoredNumber(saved.passwordMinimums?.[field], 0, 128, '');
+            // Preserve invalid legacy values for correction instead of weakening a rule by rounding.
+            const value = saved.passwordMinimums?.[field];
+            const input = minimumField(field);
+            input.value = typeof value === 'string' || typeof value === 'number' ? value : '';
+            if (input.value && input.validity.valid) input.value = input.valueAsNumber;
         }
         if (saved.passNumCount !== undefined) document.getElementById('pass-num-count').value = readStoredNumber(saved.passNumCount, 1, 10, 2);
         if (saved.userNumCount !== undefined) document.getElementById('user-num-count').value = readStoredNumber(saved.userNumCount, 1, 9, 3);
@@ -906,8 +895,9 @@ function restoreBoolean(saved, key, elementId) {
 }
 
 function readStoredNumber(value, min, max, fallback) {
-    const parsed = Number.parseInt(value, 10);
-    if (!Number.isFinite(parsed)) return fallback;
+    if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return fallback;
+    const parsed = Number(value);
+    if (!Number.isInteger(parsed)) return fallback;
     return Math.min(max, Math.max(min, parsed));
 }
 
@@ -938,31 +928,73 @@ function renderProfiles() {
 }
 
 function loadProfiles() {
-    if (isParanoid()) return;
+    if (isParanoid() || profilesInMemoryOnly) return;
+    let raw;
     try {
-        const value = JSON.parse(localStorage.getItem(STORAGE_KEYS.profiles));
-        savedProfiles = Array.isArray(value) ? value.filter((p) => p && typeof p.name === 'string' && p.name.trim() && p.name.length <= 40 && p.settings && typeof p.settings === 'object').slice(0, 20) : [];
-    } catch (error) { savedProfiles = []; }
+        raw = localStorage.getItem(STORAGE_KEYS.profiles);
+    } catch (error) {
+        // Never write a cached list back if we could not check for removals in another tab.
+        profilesInMemoryOnly = true;
+        return;
+    }
+    let value;
+    try { value = JSON.parse(raw); } catch (error) { value = []; }
+    const profiles = Array.isArray(value) ? value.filter((p) => p && typeof p.name === 'string'
+        && p.name.trim() && p.name.length <= 40 && p.settings && typeof p.settings === 'object').slice(0, 20) : [];
+    let migrated = false;
+    for (const { settings } of profiles) {
+        if (settings.mode !== 'pattern' && Object.hasOwn(settings, 'patternStr')) {
+            delete settings.patternStr;
+            migrated = true;
+        }
+    }
+    if (migrated) {
+        try {
+            if (localStorage.getItem(STORAGE_KEYS.profiles) === raw) {
+                localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(profiles));
+            }
+        } catch (error) { /* Still use the sanitized presets in memory. */ }
+    }
+    const selected = el.profileSelect.value;
+    const previous = selected.startsWith('saved:') && savedProfiles[Number(selected.slice(6))];
+    savedProfiles = profiles;
     renderProfiles();
+    if (previous) {
+        const index = profiles.findIndex((profile) => profile.name === previous.name);
+        if (index !== -1 && JSON.stringify(profiles[index].settings) === JSON.stringify(previous.settings)) {
+            el.profileSelect.value = `saved:${index}`;
+        } else if (el.profileName.value === previous.name) {
+            el.profileName.value = '';
+        }
+        updateActionAvailability();
+    }
 }
 
 function persistProfiles() {
     if (isParanoid()) return false;
-    try {
-        localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(savedProfiles));
-        return true;
-    } catch (error) {
-        showToast('Storage is unavailable. This preset will last only until the page closes.');
-        return false;
+    if (!profilesInMemoryOnly) {
+        try {
+            localStorage.setItem(STORAGE_KEYS.profiles, JSON.stringify(savedProfiles));
+            return true;
+        } catch (error) { profilesInMemoryOnly = true; }
     }
+    showToast('Storage is unavailable. Preset changes will last only until the page closes.');
+    return false;
 }
+
+window.addEventListener('storage', (event) => {
+    if (isParanoid() || (event.key !== STORAGE_KEYS.profiles && event.key !== null)) return;
+    profilesInMemoryOnly = false;
+    loadProfiles();
+});
 
 function exportPortableProfile() {
     if (isParanoid() || !canGenerateHere() || bulkJob) return;
     try {
         const recipe = collectGenerationProfile();
-        if (recipe.mode === 'pattern') delete recipe.options.template;
+        // Validate the user's actual pattern before removing private text.
         const { profile } = prepareGenerationProfile(recipe, WORDS);
+        if (recipe.mode === 'pattern') delete recipe.options.template;
         const data = profile.mode === 'pattern' ? recipe : { ...profile, options: { ...profile.options } };
         if (profile.mode === 'password') {
             for (const field of Object.keys(PASSWORD_MINIMUMS)) {
@@ -970,7 +1002,9 @@ function exportPortableProfile() {
             }
         }
         downloadLocalFile(`${JSON.stringify(data, null, 2)}\n`, 'homelab-vault-profile.json', 'application/json');
-        showToast('Downloaded the generation profile.');
+        showToast(needsPatternTemplate(recipe)
+            ? 'Profile downloaded. Enter a new pattern after importing.'
+            : 'Downloaded the generation profile.');
     } catch (error) {
         showToast(`Could not export this profile. ${error.message}`);
     }
@@ -1029,15 +1063,24 @@ async function importPortableProfile() {
     el.profileFile.value = '';
     if (!file || isParanoid() || !canGenerateHere() || bulkJob) return;
     const request = ++profileImportRequest;
+    const revision = generationRevision;
     if (file.size > MAX_PROFILE_BYTES) {
         showToast('Choose a generation profile under 16 KiB.');
         return;
     }
-    const mayApply = () => request === profileImportRequest && !isParanoid() && canGenerateHere() && !bulkJob;
+    const mayApply = () => request === profileImportRequest && revision === generationRevision
+        && !isParanoid() && canGenerateHere() && !bulkJob;
     try {
         const data = await file.text();
         if (!mayApply()) return;
         const supplied = JSON.parse(data);
+        if (needsPatternTemplate(supplied)) {
+            const { mode, options } = normalizeGenerationProfile(supplied);
+            applyPortableProfile({ mode, options: { ...options, template: '' } }, supplied.options);
+            el.patternInput.focus();
+            showToast(`Enter a pattern that generates up to ${options.maxLength} characters.`);
+            return;
+        }
         const { profile } = prepareGenerationProfile(supplied, WORDS);
         applyPortableProfile(profile, supplied.options);
         showToast('Generation profile loaded.');
@@ -1064,7 +1107,7 @@ function applyProfile(value) {
     };
     const profile = value.startsWith('saved:') ? savedProfiles[Number(value.slice(6))] : null;
     if (!profile && !Object.hasOwn(presets, value)) return;
-    applySettings(profile ? profile.settings : { ...base, ...presets[value] }, true);
+    applySettings(profile ? profile.settings : { ...base, ...presets[value] }, !profile || profile.settings.mode === 'pattern');
     updateUI();
     saveSettings();
     el.profileSelect.value = value;
@@ -1084,8 +1127,11 @@ function applyParanoidMode(active, updateAddress = true) {
     if (active) {
         clearSavedPreferences();
         savedProfiles = [];
+        profilesInMemoryOnly = false;
+        el.profileName.value = '';
         renderProfiles();
     } else {
+        loadProfiles();
         saveSettings();
     }
     if (updateAddress) {
@@ -1103,7 +1149,7 @@ function bindBoundedNumber(input, min, max, fallback) {
     let lastGeneratedValue = readIntField(input.id, min, max, fallback);
 
     input.addEventListener('input', () => {
-        const value = Number.parseInt(input.value, 10);
+        const value = input.valueAsNumber;
         if (!Number.isInteger(value) || value < min || value > max) return;
         lastGeneratedValue = value;
         generate();
@@ -1134,7 +1180,7 @@ el.length.addEventListener('input', () => {
     saveSettings();
 });
 el.lengthNum.addEventListener('input', () => {
-    const value = Number.parseInt(el.lengthNum.value, 10);
+    const value = el.lengthNum.valueAsNumber;
     const min = Number.parseInt(el.lengthNum.min, 10);
     const max = Number.parseInt(el.lengthNum.max, 10);
     if (!Number.isInteger(value) || value < min || value > max) return;
@@ -1281,6 +1327,20 @@ el.exportCsvBtn.addEventListener('click', () => bulkExport('csv'));
 el.exportTxtBtn.addEventListener('click', () => bulkExport('txt'));
 el.exportJsonBtn.addEventListener('click', () => bulkExport('json'));
 
+function fitQr() {
+    const canvas = el.qrContainer.querySelector('canvas');
+    if (!canvas || !el.qrModal.open) return;
+    const modules = Number(canvas.dataset.modules);
+    const panel = el.qrContainer.parentElement;
+    const style = getComputedStyle(panel);
+    const width = panel.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    // Reserve a white border of four modules on every side. Keep the displayed
+    // grid aligned to whole CSS pixels even when the dialog changes size.
+    const scale = Math.max(1, Math.floor(Math.min(canvas.width / modules, width / (modules + 8))));
+    el.qrContainer.style.setProperty('--qr-size', `${modules * scale}px`);
+    el.qrContainer.style.setProperty('--qr-border', `${scale * 4}px`);
+}
+
 el.qrBtn.addEventListener('click', () => {
     if (!currentResult) return;
     if (typeof QRCode === 'undefined') {
@@ -1305,6 +1365,7 @@ el.qrBtn.addEventListener('click', () => {
             // four pixels per module for dense credentials before CSS scaling.
             const matrix = qr._oQRCode;
             const modules = matrix.getModuleCount();
+            canvas.dataset.modules = String(modules);
             const scale = Math.max(4, Math.floor(210 / modules));
             canvas.width = canvas.height = modules * scale;
             const context = canvas.getContext('2d');
@@ -1321,6 +1382,8 @@ el.qrBtn.addEventListener('click', () => {
         // QRCode.js mirrors its input into title; the canvas is sufficient.
         el.qrContainer.removeAttribute('title');
         el.qrModal.showModal();
+        fitQr();
+        window.addEventListener('resize', fitQr);
         el.qrClose.focus();
     } catch (error) {
         cleanupQr();
@@ -1369,6 +1432,9 @@ el.profileSave.addEventListener('click', () => {
     if (isParanoid()) return;
     const name = el.profileName.value.trim().slice(0, 40);
     if (!name) { showToast('Enter a preset name.'); el.profileName.focus(); return; }
+    if (!validMinimums()) { showToast('Password minimums must be whole numbers from 0 to 128 or blank for Auto.'); return; }
+    // A suspended tab may not have received the storage event yet.
+    loadProfiles();
     let index = savedProfiles.findIndex((p) => p.name === name);
     if (index === -1) {
         if (savedProfiles.length >= 20) { showToast('Delete a preset before adding another (maximum 20).'); return; }
@@ -1383,11 +1449,15 @@ el.profileSave.addEventListener('click', () => {
 });
 el.profileDelete.addEventListener('click', () => {
     if (isParanoid() || !el.profileSelect.value.startsWith('saved:')) return;
-    savedProfiles.splice(Number(el.profileSelect.value.slice(6)), 1);
-    persistProfiles();
+    const selected = savedProfiles[Number(el.profileSelect.value.slice(6))];
+    loadProfiles();
+    const index = savedProfiles.findIndex((profile) => profile.name === selected?.name);
+    if (index === -1) return;
+    savedProfiles.splice(index, 1);
+    const persisted = persistProfiles();
     renderProfiles();
     el.profileName.value = '';
-    showToast('Preset removed.');
+    if (persisted) showToast('Preset removed.');
 });
 
 const privateLaunch = new URLSearchParams(location.hash.slice(1)).has('paranoid');

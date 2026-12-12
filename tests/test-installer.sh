@@ -52,9 +52,13 @@ setup_fixture() {
     WEB_ROOT="${case_dir}/site"
     CADDY_CONFIG="${case_dir}/Caddyfile"
     CADDY_HOME="${case_dir}/caddy-home"
-    CONFIG_BACKUP="${case_dir}/Caddyfile.previous"
+    TEMP_DIR="${case_dir}/staging"
+    CONFIG_BACKUP="${TEMP_DIR}/Caddyfile.previous"
+    RECOVERY_DIR="${case_dir}/recovery"
+    CA_CERT="${CADDY_HOME}/root.crt"
+    PUBLIC_CA="${WEB_ROOT}/caddy-root.crt"
     SITE_STAGE="${case_dir}/.homelab-vault.new.fixture"
-    mkdir -p "$WEB_ROOT" "$SITE_STAGE" "$CADDY_HOME"
+    mkdir -p "$WEB_ROOT" "$SITE_STAGE" "$CADDY_HOME" "$TEMP_DIR"
     printf 'old site\n' >"${WEB_ROOT}/index.html"
     printf 'old metadata\n' >"${WEB_ROOT}/${DEPLOYMENT_FILE}"
     printf 'new site\n' >"${SITE_STAGE}/index.html"
@@ -63,6 +67,7 @@ setup_fixture() {
     printf 'old config\n' >"$CADDY_CONFIG"
     cp "$CADDY_CONFIG" "$CONFIG_BACKUP"
     printf 'private CA fixture\n' >"${CADDY_HOME}/root.key"
+    printf 'public CA fixture\n' >"$CA_CERT"
     HAD_WEB_ROOT=1
     HAD_CONFIG=1
     CADDY_WAS_ACTIVE=1
@@ -72,18 +77,114 @@ setup_fixture() {
     # are replaced, making the harness runnable by an unprivileged CI user.
     install() {
         install_mode=0644
+        install_directory=0
         while [ "$#" -gt 0 ]; do
             case "$1" in
                 -o|-g) shift 2 ;;
                 -m) install_mode=$2; shift 2 ;;
+                -d) install_directory=1; shift ;;
                 *) break ;;
             esac
         done
+        if [ "$install_directory" -eq 1 ]; then
+            command mkdir -p -- "$1"
+            command chmod "$install_mode" "$1"
+            return
+        fi
         command cp -- "$1" "$2"
         command chmod "$install_mode" "$2"
     }
     systemctl() { printf '%s\n' "$*" >>"$service_log"; }
 }
+
+# Render the actual template the way a previous installation did. Any future
+# template change must keep the old fingerprints and add the new one.
+render_fixture() {
+    printf '%s\n' "$MANAGED_MARKER"
+    sed -e 's|^https://<LXC_IPV4> {|https://192.0.2.50 {|' \
+        -e '/^[[:space:]]*ip_address_must_be_configured[[:space:]]*$/d' \
+        "${repo_dir}/deploy/Caddyfile"
+}
+
+case_dir="${test_root}/known-config"
+(
+    setup_fixture
+    printf 'IP=192.0.2.50\n' >"${WEB_ROOT}/${DEPLOYMENT_FILE}"
+    render_fixture >"$CADDY_CONFIG"
+    inspect_caddy_config
+    require_unchanged_config
+    save_config_recovery
+    recovery="${RECOVERY_DIR}/Caddyfile.previous"
+    cmp -s "$CADDY_CONFIG" "$recovery" || fail 'configuration recovery copy differs'
+    [ "$(stat -c %a "$recovery")" = 600 ] || fail 'recovery file permissions'
+    [ "$(stat -c %a "$RECOVERY_DIR")" = 700 ] || fail 'recovery directory permissions'
+
+    # v2.2 predates the manifest and its CSP changes.
+    render_fixture | sed -e '/@web_manifest/d' \
+        -e "s/ connect-src 'none'; manifest-src 'self';//" >"$CADDY_CONFIG"
+    inspect_caddy_config
+    save_config_recovery
+    cmp -s "$CADDY_CONFIG" "$recovery" || fail 'configuration recovery was not refreshed'
+    trap cleanup EXIT
+    activate_site
+    render_fixture >"$CADDY_CONFIG"
+    DEPLOYMENT_HEALTHY=1
+)
+cmp -s "${case_dir}/staging/Caddyfile.previous" "${case_dir}/recovery/Caddyfile.previous" || fail 'persistent recovery removed on success'
+pass 'known Vault-only renderings upgrade with private persistent recovery'
+
+case_dir="${test_root}/unknown-config"
+(
+    setup_fixture
+    printf 'IP=192.0.2.50\n' >"${WEB_ROOT}/${DEPLOYMENT_FILE}"
+    for variant in extra-site unmarked-site edited changed-ip invalid-ip; do
+        case "$variant" in
+            extra-site|unmarked-site)
+                render_fixture >"$CADDY_CONFIG"
+                if [ "$variant" = unmarked-site ]; then sed -i '1d' "$CADDY_CONFIG"; fi
+                printf '\nother.example.com {\n\trespond "keep me"\n}\n' >>"$CADDY_CONFIG" ;;
+            edited) render_fixture | sed 's/encode zstd gzip/encode gzip/' >"$CADDY_CONFIG" ;;
+            changed-ip) render_fixture | sed 's/192\.0\.2\.50/192.0.2.51/' >"$CADDY_CONFIG" ;;
+            invalid-ip)
+                render_fixture | sed 's/192\.0\.2\.50/999.0.2.50/' >"$CADDY_CONFIG"
+                printf 'IP=999.0.2.50\n' >"${WEB_ROOT}/${DEPLOYMENT_FILE}" ;;
+        esac
+        cp "$CADDY_CONFIG" "${case_dir}/original"
+        if (inspect_caddy_config) 2>/dev/null; then fail "unsafe config accepted: $variant"; fi
+        cmp -s "$CADDY_CONFIG" "${case_dir}/original" || fail "unsafe config altered: $variant"
+        printf 'IP=192.0.2.50\n' >"${WEB_ROOT}/${DEPLOYMENT_FILE}"
+    done
+    render_fixture >"$CADDY_CONFIG"
+    inspect_caddy_config
+    printf '# concurrent edit\n' >>"$CADDY_CONFIG"
+    if (trap cleanup EXIT; CADDY_PACKAGE_TOUCHED=1; require_unchanged_config) 2>/dev/null; then
+        fail 'concurrent Caddyfile edit went unnoticed'
+    fi
+    grep -Fxq '# concurrent edit' "$CADDY_CONFIG" || fail 'rollback destroyed concurrent edit'
+    [ ! -e "$service_log" ] && [ ! -e "$RECOVERY_DIR" ] || fail 'unsafe config affected service or recovery'
+    [ "$(cat "${WEB_ROOT}/index.html")" = 'old site' ] || fail 'unsafe config affected the site'
+)
+pass 'shared sites and local edits are preserved before activation, including concurrent edits'
+
+for download in fresh enabled removed; do
+    case_dir="${test_root}/ca-${download}"
+    (
+        setup_fixture
+        case "$download" in
+            fresh) rm -rf -- "$WEB_ROOT"; HAD_WEB_ROOT=0 ;;
+            enabled) printf 'prior certificate\n' >"$PUBLIC_CA" ;;
+        esac
+        activate_site
+        publish_ca_if_enabled
+        if [ "$download" = removed ]; then
+            [ "$PUBLISH_CA" -eq 0 ] && [ ! -e "$PUBLIC_CA" ] || fail 'CA download was republished'
+        else
+            [ "$PUBLISH_CA" -eq 1 ] && cmp -s "$PUBLIC_CA" "$CA_CERT" || fail 'public CA download missing'
+        fi
+        [ "$certificate_digest" = "$(sha256sum "$CA_CERT" | cut -d ' ' -f 1)" ] || fail 'CA fingerprint differs'
+    )
+done
+pass 'new sites offer the public CA and upgrades honor removal of the download'
 
 # A failed health check after both swaps must restore files, metadata, config,
 # and the prior active/enabled service state without replacing the existing CA.

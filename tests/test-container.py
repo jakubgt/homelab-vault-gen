@@ -28,6 +28,32 @@ class FakeClient:
         return (ROOT / name).read_bytes()
 
 
+class ReleaseCheckout:
+    """Simulate a clean detached release checkout after protected main advances."""
+    tip = "d" * 40
+    branch = ""
+    head = COMMIT
+    protected = True
+    history = [tip, COMMIT]
+
+    def git(self, *args):
+        return {
+            ("branch", "--show-current"): self.branch,
+            ("rev-parse", "HEAD"): self.head,
+            ("status", "--porcelain", "--untracked-files=all"): "",
+            ("remote", "get-url", "origin"): f"https://github.com/{publisher.policy.REPOSITORY}.git",
+            ("--no-replace-objects", "rev-list", "--first-parent", self.tip, "--"): "\n".join(self.history),
+        }[args]
+
+    def api(self, method, endpoint):
+        repo = publisher.policy.REPOSITORY
+        return {
+            ("GET", f"repos/{repo}"): {"full_name": repo, "default_branch": "main", "permissions": {"admin": True}},
+            ("GET", f"repos/{repo}/branches/main"): {"protected": self.protected, "commit": {"sha": self.tip}},
+            ("GET", f"repos/{repo}/immutable-releases"): {"enabled": True},
+        }[(method, endpoint)]
+
+
 class FakeDocker:
     def __init__(self):
         self.commands = []
@@ -167,13 +193,30 @@ class PublicationTests(unittest.TestCase):
              patch.object(publisher.policy, "verify_assets") as assets:
             client = ReleaseClient()
             publisher.verify_release(client, ROOT, VERSION, COMMIT)
-            checkout.assert_called_once_with(client, COMMIT)
-            main.assert_called_once_with(client, COMMIT)
+            checkout.assert_called_once_with(client, COMMIT, allow_detached=True)
+            main.assert_called_once_with(client, COMMIT, allow_first_parent=True)
             rules.assert_called_once_with(client, ROOT)
             ci.assert_called_once_with(client, COMMIT)
             tag.assert_called_once_with(client, f"v{VERSION}", COMMIT)
             self.assertEqual(assets.call_args.args[1], expected)
             self.assertTrue(assets.call_args.kwargs["complete"])
+
+    def test_older_release_is_allowed_only_on_protected_first_parent_history(self):
+        policy = publisher.policy
+        client = ReleaseCheckout()
+        policy.verify_checkout(client, COMMIT, allow_detached=True)
+        policy.verify_main_and_immutability(client, COMMIT, allow_first_parent=True)
+        # The same inputs must never qualify for a new source publication.
+        with self.assertRaisesRegex(policy.PolicyError, "Check out main"):
+            policy.verify_checkout(client, COMMIT)
+        with self.assertRaisesRegex(policy.PolicyError, "main has moved"):
+            policy.verify_main_and_immutability(client, COMMIT)
+        for key, value in [("history", [client.tip, "e" * 40]), ("protected", False), ("tip", "malformed")]:
+            with self.subTest(key=key), patch.object(client, key, value), self.assertRaises(policy.PolicyError):
+                policy.verify_main_and_immutability(client, COMMIT, allow_first_parent=True)
+        for key, value in [("head", client.tip), ("branch", "feature")]:
+            with self.subTest(key=key), patch.object(client, key, value), self.assertRaises(policy.PolicyError):
+                policy.verify_checkout(client, COMMIT, allow_detached=True)
 
     def test_wrong_owner_is_rejected_by_release_gate(self):
         class WrongOwner:

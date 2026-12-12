@@ -67,6 +67,7 @@ test('profile files apply password rules and passphrase limits without a browser
     const write = (mode, options) => fs.writeFileSync(profile, JSON.stringify({ version: 1, mode, options }));
     try {
         write('password', { length: 10, maxLength: 10, syms: false, exclude: 'lI1O0', minNums: 6 });
+        assert.equal(run(['--profile', profile, '--template-stdin'], '[0-9]{6}').status, 1);
         for (const password of values(['--profile', profile, '--count', '4'], 4)) {
             assert.match(password, /^(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9]{10}$/);
             assert.doesNotMatch(password, /[lI1O0]/);
@@ -81,6 +82,12 @@ test('profile files apply password rules and passphrase limits without a browser
 
         write('pattern', {});
         assert.match(values(['--profile', profile])[0], /^[A-Z]{3}-[0-9]{4}-[a-z]{5}$/);
+        write('pattern', { maxLength: 6 });
+        assert.match(run(['--profile', profile]).stderr, /--template-stdin/);
+        assert.match(values(['--profile', profile, '--template-stdin'], 1, '[0-9]{6}')[0], /^[0-9]{6}$/);
+        assert.equal(run(['--profile', profile, '--template-stdin'], '[0-9]{7}').status, 1);
+        write('pattern', { template: 'EXISTING' });
+        assert.equal(run(['--profile', profile, '--template-stdin'], '[0-9]{6}').status, 1);
 
         const invalid = [
             ['password', '--profile', profile], ['--profile', profile, '--length', '16'],
@@ -125,6 +132,10 @@ test('invalid options fail without printing any generated credential or template
         assert.ok(!result.stderr.includes('DO-NOT-ECHO-THIS'));
     }
     const oversized = run(['pattern', '--template-stdin'], 'SECRET' + 'x'.repeat(600));
+    const conflicting = run(['pattern', '--template', '', '--template-stdin'], 'PRIVATE');
+    assert.equal(conflicting.status, 1);
+    assert.equal(conflicting.stdout, '');
+    assert.match(conflicting.stderr, /exactly one/);
     assert.equal(oversized.status, 1);
     assert.equal(oversized.stdout, '');
     assert.ok(!oversized.stderr.includes('SECRET'));

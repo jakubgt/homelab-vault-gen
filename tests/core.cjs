@@ -329,6 +329,10 @@ test('passphrase profiles report actual range and count only word sequences that
     assert.equal(capped.maxLength, 10);
     assert.equal(capped.entropy, Math.log2(20)); // 8 all-short and 12 with exactly one long word
     assert.equal(capped.entropyDetails.constrained, true);
+    assert.equal(capped.entropyDetails.wordListSize, 3);
+    const tight = core.prepareGenerationProfile(profile('passphrase', { ...options, maxLength: 8 }), list);
+    assert.equal(tight.entropyDetails.wordListSize, 2);
+    assert.equal(tight.entropy, 3);
     assert.equal(decode(capped.generate(() => 0)), 'aa-aa-aa');
     assert.equal(decode(capped.generate((max) => max - 1)), 'cccc-bb-bb');
     assert.equal(decode(capped.generate(() => 0)), 'aa-aa-aa'); // the budget resets for each draw
@@ -351,6 +355,9 @@ test('preparation shares pattern execution and enforces username and raw length 
     assert.equal(pattern.minLength, 5);
     assert.throws(() => core.prepareGenerationProfile(profile('pattern', { template: 'LITERAL', maxLength: 6 })), /output is too long/);
     assert.equal(core.prepareGenerationProfile(profile('pattern', {})).maxLength, 14);
+    assert.equal(core.needsPatternTemplate(profile('pattern', { maxLength: 6 })), true);
+    assert.equal(core.needsPatternTemplate(profile('pattern', { maxLength: 14 })), false);
+    assert.equal(core.needsPatternTemplate(profile('pattern', { maxLength: 6, template: '[0-9]{6}' })), false);
 
     const username = core.prepareGenerationProfile(profile('username', { separator: '-', maxLength: 9 }), ['a', 'bb', 'cccc']);
     assert.equal(username.entropy, null);

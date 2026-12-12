@@ -80,10 +80,10 @@ class Docker:
 
 
 def verify_release(client, root, version, commit):
-    policy.verify_checkout(client, commit)
+    policy.verify_checkout(client, commit, allow_detached=True)
     policy.require(client.api("GET", "user").get("login") == "jakubgt",
                    "Authenticate GitHub CLI as jakubgt before publishing.")
-    policy.verify_main_and_immutability(client, commit)
+    policy.verify_main_and_immutability(client, commit, allow_first_parent=True)
     policy.verify_tag_rules(client, root)
     policy.verify_ci(client, commit)
     policy.verify_tag(client, f"v{version}", commit)

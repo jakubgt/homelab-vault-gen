@@ -5,7 +5,7 @@ umask 077
 
 REPO_URL="https://github.com/jakubgt/homelab-vault-gen.git"
 API_ROOT="https://api.github.com/repos/jakubgt/homelab-vault-gen"
-RELEASE_VERSION="2.5.0"
+RELEASE_VERSION="2.5.1"
 PINNED_INSTALLER_PROTOCOL=2
 WEB_ROOT="/srv/homelab-vault"
 SITE_PARENT="${WEB_ROOT%/*}"
@@ -13,6 +13,7 @@ WEB_MARKER=".homelab-vault-managed"
 DEPLOYMENT_FILE=".homelab-vault-deployment"
 LOCK_FILE="/run/homelab-vault/install.lock"
 CADDY_CONFIG="/etc/caddy/Caddyfile"
+RECOVERY_DIR="/var/backups/homelab-vault"
 CADDY_HOME="/var/lib/caddy"
 CA_CERT="${CADDY_HOME}/.local/share/caddy/pki/authorities/local/root.crt"
 PUBLIC_CA="${WEB_ROOT}/caddy-root.crt"
@@ -26,6 +27,7 @@ CONFIG_MUTATION_BEGUN=0
 DEPLOYMENT_HEALTHY=0
 HAD_CONFIG=0
 HAD_WEB_ROOT=0
+PUBLISH_CA=1
 CADDY_WAS_ACTIVE=0
 CADDY_WAS_ENABLED=0
 CADDY_PREINSTALLED=0
@@ -113,6 +115,12 @@ restore_previous_site() {
 restore_previous_caddy() {
     set +e
     caddy_restore_failed=0
+    # A package upgrade may have started before a local edit was detected.
+    # Leave that edit intact if we never swapped in the Vault configuration.
+    if [ "$HAD_CONFIG" -eq 1 ] && [ "$CONFIG_MUTATION_BEGUN" -eq 0 ] && ! config_matches_snapshot; then
+        printf 'Caddy configuration changed during installation. Preserving the current file.\n' >&2
+        return 1
+    fi
     printf '\nRestoring the previous Caddy configuration and service state.\n' >&2
 
     if [ "$HAD_CONFIG" -eq 1 ] && [ -f "$CONFIG_BACKUP" ]; then
@@ -199,7 +207,7 @@ github_metadata() {
     curl --proto '=https' --tlsv1.2 --fail --silent --show-error \
         --connect-timeout 15 --max-time 60 --max-filesize 1048576 \
         -H 'Accept: application/vnd.github+json' \
-        -H 'X-GitHub-Api-Version: 2022-11-28' "${API_ROOT}/$1"
+        -H 'X-GitHub-Api-Version: 2026-03-10' "${API_ROOT}/$1"
 }
 
 # Python parses untrusted API JSON; no API value is evaluated as shell code.
@@ -307,6 +315,79 @@ read_deployment_value() {
     sed -n "s/^${1}=//p" "${WEB_ROOT}/${DEPLOYMENT_FILE}"
 }
 
+# Only the installed IPv4 address varies in each historical rendering. Put
+# the template placeholder back and compare every other byte, including any
+# management marker. A marker by itself cannot authorize replacing a site.
+known_vault_config() {
+    previous_ip="$(awk '
+        /^https:\/\/[0-9.]+ \{$/ {
+            ip = substr($1, 9)
+            if (++seen != 1 || split(ip, parts, "[.]") != 4) exit 1
+            for (i = 1; i <= 4; i++)
+                if (parts[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || parts[i] > 255) exit 1
+            print ip
+        }
+        END { if (seen != 1) exit 1 }
+    ' "$1")" || return 1
+    metadata="${WEB_ROOT}/${DEPLOYMENT_FILE}"
+    [ ! -L "$metadata" ] || return 1
+    if [ -e "$metadata" ]; then
+        [ -f "$metadata" ] || return 1
+        [ "$(read_deployment_value IP)" = "$previous_ip" ] || return 1
+    fi
+
+    normalized="${TEMP_DIR}/Caddyfile.normalized"
+    sed -E 's|^https://[0-9.]+ \{$|https://<LXC_IPV4> {|' "$1" >"$normalized" || return 1
+    config_digest="$(sha256sum "$normalized")" || return 1
+    # SHA-256 of the template minus the guard line, with the installer marker
+    # prepended except for the original manual setup. Test new templates too.
+    case "${config_digest%% *}" in
+        a22ac4e9a40c0663733e08b9cca0e97c24f4e78cd41339989827de6fd24d35df) return 0 ;; # cbb1f86
+        acad70f3576afc1e0cae2fbc6d94e367c26fa9f1bfef2ee47c6bed4b9f8e7177) return 0 ;; # v2.1
+        9036b1aa0c3921b5ac3ff983e46d32dd66091fd2f851e9460bde7d2b0b63d6c0) return 0 ;; # v2.2
+        ff6069344ce4755236b3561e36d3b2895ea939087e6f9c414d9a045a77eb10ff) return 0 ;; # v2.3–v2.5
+        *) return 1 ;;
+    esac
+}
+
+inspect_caddy_config() {
+    if [ -L "$CADDY_CONFIG" ]; then
+        die "${CADDY_CONFIG} is a symbolic link. Refusing to replace it."
+    elif [ -f "$CADDY_CONFIG" ]; then
+        HAD_CONFIG=1
+        CONFIG_BACKUP="${TEMP_DIR}/Caddyfile.previous"
+        cp -- "$CADDY_CONFIG" "$CONFIG_BACKUP"
+        known_vault_config "$CONFIG_BACKUP" \
+            || die "${CADDY_CONFIG} is edited, shared or unfamiliar. Preserve your settings and use a dedicated Vault installation or update your site manually."
+    elif [ -e "$CADDY_CONFIG" ]; then
+        die "${CADDY_CONFIG} is not a regular file. Refusing to replace it."
+    elif [ "$CADDY_WAS_ACTIVE" -eq 1 ]; then
+        die "An active Caddy service has no ${CADDY_CONFIG}; refusing to replace an unknown deployment."
+    fi
+}
+
+config_matches_snapshot() {
+    [ ! -L "$CADDY_CONFIG" ] && [ -f "$CADDY_CONFIG" ] && cmp -s "$CONFIG_BACKUP" "$CADDY_CONFIG"
+}
+
+require_unchanged_config() {
+    if [ "$HAD_CONFIG" -eq 1 ]; then
+        config_matches_snapshot || die "${CADDY_CONFIG} changed during installation. Review the change before retrying."
+    elif [ "$CADDY_PACKAGE_TOUCHED" -eq 0 ] && { [ -e "$CADDY_CONFIG" ] || [ -L "$CADDY_CONFIG" ]; }; then
+        die "${CADDY_CONFIG} appeared during installation. Review it before retrying."
+    fi
+}
+
+save_config_recovery() {
+    [ "$HAD_CONFIG" -eq 1 ] || return 0
+    [ ! -L "$RECOVERY_DIR" ] || die "Refusing a symbolic link at ${RECOVERY_DIR}."
+    install -d -o root -g root -m 0700 "$RECOVERY_DIR"
+    recovery_tmp="$(mktemp "${RECOVERY_DIR}/Caddyfile.XXXXXX")"
+    install -o root -g root -m 0600 "$CONFIG_BACKUP" "$recovery_tmp"
+    mv -fT -- "$recovery_tmp" "${RECOVERY_DIR}/Caddyfile.previous"
+    say "Previous Caddy configuration saved to ${RECOVERY_DIR}/Caddyfile.previous"
+}
+
 show_status() {
     deployed_commit="$(read_deployment_value COMMIT)"
     if [ -z "$deployed_commit" ]; then
@@ -362,6 +443,20 @@ activate_site() {
     [ -z "$SITE_BACKUP" ] || mv -- "$WEB_ROOT" "$SITE_BACKUP"
     mv -- "$SITE_STAGE" "$WEB_ROOT"
     SITE_STAGE=""
+}
+
+publish_ca_if_enabled() {
+    # New installs offer the public certificate for initial client setup.
+    # An upgrade must respect a download removed from an existing Vault site.
+    if [ -n "$SITE_BACKUP" ] && [ -f "${SITE_BACKUP}/index.html" ] && \
+        { [ ! -f "${SITE_BACKUP}/caddy-root.crt" ] || [ -L "${SITE_BACKUP}/caddy-root.crt" ]; }; then
+        PUBLISH_CA=0
+        digest_line="$(sha256sum "$CA_CERT")"
+    else
+        install -o root -g caddy -m 0640 "$CA_CERT" "$PUBLIC_CA"
+        digest_line="$(sha256sum "$PUBLIC_CA")"
+    fi
+    certificate_digest="${digest_line%% *}"
 }
 
 acquire_install_lock() {
@@ -438,26 +533,6 @@ if systemctl is-enabled --quiet caddy 2>/dev/null; then
     CADDY_WAS_ENABLED=1
 fi
 
-if [ -L "$CADDY_CONFIG" ]; then
-    die "${CADDY_CONFIG} is a symbolic link. Move it aside before continuing."
-elif [ -f "$CADDY_CONFIG" ]; then
-    HAD_CONFIG=1
-    CONFIG_BACKUP="${TEMP_DIR}/Caddyfile.previous"
-    cp -p -- "$CADDY_CONFIG" "$CONFIG_BACKUP"
-
-    if ! grep -Fq "$MANAGED_MARKER" "$CADDY_CONFIG"; then
-        if ! grep -Fq 'Homelab Vault' "$CADDY_CONFIG" || ! grep -Fq '/srv/homelab-vault' "$CADDY_CONFIG"; then
-            die "${CADDY_CONFIG} belongs to another deployment. Move it aside before continuing."
-        fi
-    fi
-elif [ -e "$CADDY_CONFIG" ]; then
-    die "${CADDY_CONFIG} is not a regular file. Move it aside before continuing."
-fi
-
-if [ "$CADDY_WAS_ACTIVE" -eq 1 ] && [ "$HAD_CONFIG" -eq 0 ]; then
-    die "An active Caddy service has no ${CADDY_CONFIG}; refusing to replace an unknown deployment."
-fi
-
 if [ -L "$WEB_ROOT" ]; then
     die "${WEB_ROOT} is a symbolic link. Move it aside before continuing."
 elif [ -d "$WEB_ROOT" ]; then
@@ -481,6 +556,8 @@ elif [ -d "$WEB_ROOT" ]; then
 elif [ -e "$WEB_ROOT" ]; then
     die "${WEB_ROOT} is not a directory. Move it aside before continuing."
 fi
+
+inspect_caddy_config
 
 say "Installing the required Debian packages"
 export DEBIAN_FRONTEND=noninteractive
@@ -567,6 +644,8 @@ install -o root -g root -m 0644 \
     "${TEMP_DIR}/caddy-stable.list" \
     /etc/apt/sources.list.d/caddy-stable.list
 apt-get update
+require_unchanged_config
+save_config_recovery
 CADDY_PACKAGE_TOUCHED=1
 apt-get install -y caddy
 
@@ -643,6 +722,7 @@ runuser -u caddy -- env HOME="$CADDY_HOME" \
     /usr/bin/caddy validate --config "$CANDIDATE_CONFIG" --adapter caddyfile
 
 say "Activating the staged site"
+require_unchanged_config
 activate_site
 
 CONFIG_MUTATION_BEGUN=1
@@ -674,11 +754,7 @@ if [ "$healthy" -ne 1 ]; then
     die "Caddy did not pass its local HTTPS health check."
 fi
 
-# root.crt is public. Publishing it briefly makes client setup easier; the
-# installer never copies or exposes Caddy's private root.key.
-install -o root -g caddy -m 0640 "$CA_CERT" "$PUBLIC_CA"
-digest_line="$(sha256sum "$PUBLIC_CA")"
-certificate_digest="${digest_line%% *}"
+publish_ca_if_enabled
 mv -f -- "$UPDATE_CANDIDATE" "$UPDATE_COMMAND"
 UPDATE_CANDIDATE=""
 DEPLOYMENT_HEALTHY=1
@@ -695,12 +771,18 @@ fi
 printf '\nHomelab Vault is ready.\n'
 printf 'Version:     %s\nCommit:      %s\n' "$RELEASE_VERSION" "$DEPLOY_COMMIT"
 printf 'Site:        https://%s\n' "$VAULT_IP"
-printf 'CA download: https://%s/caddy-root.crt\n' "$VAULT_IP"
+if [ "$PUBLISH_CA" -eq 1 ]; then
+    printf 'CA download: https://%s/caddy-root.crt\n' "$VAULT_IP"
+else
+    printf 'CA download remains disabled. Public CA file on this LXC: %s\n' "$CA_CERT"
+fi
 printf 'CA file SHA-256: %s\n' "$certificate_digest"
 printf 'Update later: homelab-vault-update\n'
 printf 'View status:  homelab-vault-update status\n'
 printf 'Check release: homelab-vault-update check-update\n'
 printf '\nTrust caddy-root.crt on every client before using the generator.\n'
-printf 'Compare its SHA-256 with the value above, then remove the download with:\n'
-printf '  rm -f -- %s\n' "$PUBLIC_CA"
+printf 'Compare its SHA-256 with the value above.\n'
+if [ "$PUBLISH_CA" -eq 1 ]; then
+    printf 'After client setup, remove the download with:\n  rm -f -- %s\n' "$PUBLIC_CA"
+fi
 printf 'Never copy or expose Caddy\047s root.key.\n'

@@ -48,15 +48,15 @@ The review shaped v2.5.0. KeePassXC and Bitwarden informed the rules for service
 3. Select **Generate** for another value, **Copy** for the clipboard, or **QR** for local transfer.
 4. Use **Clear now** whenever you finish. After copying, a countdown shows when the displayed result will clear. The app cannot erase OS clipboard history.
 
-The compact layout keeps the result, actions, Paranoid toggle, preset, and basic generation options together. Phones use the **Mode** picker. Open **Advanced generation**, **Privacy & output**, **Downloads**, or **About & status** when needed. The strength row's **Details** disclosure shows the entropy breakdown and the assumption behind the offline crack-time estimate.
+The compact layout keeps the result, actions, Paranoid toggle, preset, and basic generation options together. Phones use the **Mode** picker. Open **Advanced generation**, **Privacy & output**, **Downloads**, or **About & status** when needed. The strength row's **Details** disclosure shows the entropy breakdown and, for passphrases, the number of words that can fit the chosen limits.
 
-Press <kbd>Space</kbd> outside a form control to generate again. The selected mode and ordinary preferences are stored in this app's `localStorage` keys unless Paranoid Mode is active. The working pattern stays in memory. An explicitly saved named Pattern preset can retain its template, including any fixed text. Use public literals such as a service prefix. Enabling Paranoid Mode removes this app's saved settings, theme, and presets while preserving unrelated origin storage.
+Press <kbd>Space</kbd> outside a form control to generate again. The selected mode and ordinary preferences are stored in this app's `localStorage` keys unless Paranoid Mode is active. The working pattern stays in memory. An explicitly saved named Pattern preset can retain its template, including any fixed text. Use public literals such as a service prefix. Enabling Paranoid Mode removes this app's saved settings, theme, and presets while preserving unrelated origin storage. Upgrading removes accidental copies of pattern text from older non-Pattern presets. Open Vault tabs refresh their preset lists when another tab clears or changes them.
 
 **Preset** includes strong passwords, alphanumeric, config-friendly, six-word passphrases, and six-digit PINs. A PIN has much less entropy than the password/passphrase defaults; use it only where a target requires a PIN and limits guessing. You can save up to 20 named presets under **Advanced generation**; saving the same name replaces that preset. Presets save settings, not a generated result.
 
 **Target length limit** is advisory unless you enable enforcement. An enforced limit rejects incompatible fixed-length settings and limits word-based generation to combinations that fit. Passphrase mode shows the possible length range and lets you use shorter words. Password mode supports explicit exclusions and required counts for each selected character class.
 
-Export a version 1 JSON profile from **Advanced generation** to move generation rules across browsers or use them with `node cli/vault.cjs --profile FILE`. The file contains generation settings. Portable Pattern profiles omit the working template and use the built-in example when imported. Named presets remain available for explicitly saving a template on the current device.
+Export a version 1 JSON profile from **Advanced generation** to use generation rules in another browser or with `node cli/vault.cjs --profile FILE`. Pattern exports omit your template, including literal text. Import uses the built-in 14-character example when it fits. With a shorter enforced limit the browser asks for a new pattern and keeps the limit in effect. For example, to use a six-character profile in the CLI, run `printf '%s\n' '[0-9]{6}' | node cli/vault.cjs --profile FILE --template-stdin`. This option only works with a Pattern profile that omits the template. Use a named Pattern preset to save a template on your own device.
 
 **Start in Paranoid mode** adds `#paranoid` to the address. Bookmark that address for future private starts. The mode uses the URL fragment, not a stored preference, and conceals each new result until you select Reveal. Moving focus to another window, hiding the tab, or leaving the page clears the result and QR. Browser clipboard permission dialogs can also cause focus loss; generate again after granting access if needed.
 
@@ -90,7 +90,7 @@ Archives from v2.3.0 or earlier keep `index.html` at the archive root. The `publ
 Save the release ZIP, matching `.manifest.json`, and `SHA256SUMS` together in one directory. From a trusted source checkout or an earlier verified release, run the bundled verifier with Python 3.10 or newer:
 
 ```bash
-python3 -I scripts/verify-release.py --directory /path/to/downloads --version 2.5.0
+python3 -I scripts/verify-release.py --directory /path/to/downloads --version 2.5.1
 ```
 
 On Windows, use `python` in place of `python3` and pass your download directory. The command reports success only when both downloaded files match `SHA256SUMS`, the external and embedded manifests agree, and every archived file matches its declared size and SHA-256. It rejects unsafe or duplicate paths and never extracts or executes archive contents. Add `--commit FULL_40_CHARACTER_COMMIT_SHA` to require a reviewed source revision.
@@ -202,14 +202,16 @@ apt-get update &&
 apt-get install -y ca-certificates curl &&
 curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
   --output /root/install-homelab-vault.sh \
-  https://raw.githubusercontent.com/jakubgt/homelab-vault-gen/v2.5.0/install-caddy-lxc.sh &&
+  https://raw.githubusercontent.com/jakubgt/homelab-vault-gen/v2.5.1/install-caddy-lxc.sh &&
 chmod 0700 /root/install-homelab-vault.sh &&
 /root/install-homelab-vault.sh
 ```
 
 The installer shows the LXC's addresses and asks for the stable IPv4 address without its CIDR suffix: enter `192.168.1.50`, not `192.168.1.50/24`.
 
-It then installs the required Debian tools, verifies that v2.5.0 is a published stable immutable release and that its exact commit belongs to protected `main`, and compares the downloaded installer with that revision. Python 3 parses the release metadata. The installer stages the same revision's assets, validates the IP-specific configuration, enables the service, checks HTTPS locally, and prints the site URL and CA file digest. A lock prevents concurrent activation and rollback. It refuses to overwrite an unrelated Caddy configuration or web root and restores the previous site, version metadata, and Caddy configuration if startup fails. Existing Caddy CA data is preserved. [Caddy’s official Debian repository](https://caddyserver.com/docs/install)
+It then installs the required Debian tools, verifies that v2.5.1 is a published stable immutable release and that its exact commit belongs to protected `main`, and compares the downloaded installer with that revision. Python 3 parses the release metadata. The installer stages the same revision's assets, validates the IP-specific configuration, enables the service, checks HTTPS locally, and prints the site URL and CA file digest. A lock prevents concurrent activation and rollback. It refuses to overwrite an unrelated Caddy configuration or web root and restores the previous site, version metadata, and Caddy configuration if startup fails. Existing Caddy CA data is preserved. [Caddy’s official Debian repository](https://caddyserver.com/docs/install)
+
+**Customized Caddy installations.** The updater checks the complete Caddyfile against known Vault configurations and the recorded site address when available. If you have edited the file or added another site, it stops before replacing the configuration. Keep your custom file and update the Vault assets manually, or move Vault to a dedicated LXC. On a managed upgrade, the previous configuration is saved at `/var/backups/homelab-vault/Caddyfile.previous` with root-only access.
 
 **Upgrading from v2.2.0 or earlier:** use the download-and-run block above once. The old `homelab-vault-update` command refuses the new protocol, so it cannot perform this migration itself. Enter the existing LXC IPv4 address when prompted. The installation preserves the Caddy CA and replaces the maintenance command with the hardened updater. An old `/opt` source checkout is left untouched; the new updater uses a temporary checkout.
 
@@ -265,7 +267,7 @@ After all clients are configured, remove the temporary public download from the 
 rm -f -- /srv/homelab-vault/caddy-root.crt
 ```
 
-The original CA remains protected under `/var/lib/caddy`. Keep that directory in secured LXC backups; rebuilding without it creates a new CA that every client must trust again.
+From v2.5.1 onward, a managed upgrade keeps the public download disabled if you removed it. The original public certificate remains at `/var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`. Keep `/var/lib/caddy` in secured LXC backups. Rebuilding without it creates a new CA that every client must trust again.
 
 ### 4. Update or change the IP
 
@@ -279,7 +281,7 @@ homelab-vault-update
 
 `status` shows the installed version, full commit, IP, and Caddy state. `check-update` asks GitHub for its latest published stable release and reports its exact commit without changing the deployment. Release selection requires immutable metadata: drafts, prereleases, mutable releases, and bare Git tags are rejected. Before checking out a candidate or executing its installer, the updater verifies that GitHub reports `main` as protected, fetches that branch's complete history, and requires the candidate to be on its first-parent history. A changed branch tip or failed API request stops the update. Installer and assets use the same verified commit.
 
-To select a reviewed version explicitly, use `homelab-vault-update v2.5.0`. A deliberate commit selection uses `homelab-vault-update update FULL_40_CHARACTER_COMMIT_SHA`; it still requires protected-main history and the hardened protocol 2 (v2.2.1 onward), but does not require a release record. It cannot execute the older protocol 1 installers. Enter the current LXC IPv4 address when prompted. To change the IP without upgrading, rerun the currently deployed version explicitly. The updater stages runtime files, revalidates Caddy, and keeps the existing CA. Root-only deployment metadata lives with the site at `/srv/homelab-vault/.homelab-vault-deployment` and is hidden by Caddy.
+To select a reviewed version explicitly, use `homelab-vault-update v2.5.1`. A deliberate commit selection uses `homelab-vault-update update FULL_40_CHARACTER_COMMIT_SHA`; it still requires protected-main history and the hardened protocol 2 (v2.2.1 onward), but does not require a release record. It cannot execute the older protocol 1 installers. Enter the current LXC IPv4 address when prompted. To change the IP without upgrading, rerun the currently deployed version explicitly. The updater stages runtime files, revalidates Caddy, and keeps the existing CA. Root-only deployment metadata lives with the site at `/srv/homelab-vault/.homelab-vault-deployment` and is hidden by Caddy.
 
 Repository ownership, protected-main administration, and authenticated GitHub delivery remain trusted. These checks do not defend against takeover of the owner account or modification of the installed updater by an attacker with root access.
 
@@ -315,7 +317,7 @@ The repository `deploy/Caddyfile` keeps commented examples for same-machine loca
 - **Safe endpoints:** Malware, malicious extensions, screen capture, developer tools, or a compromised browser can read generated values.
 - **QR privacy:** A QR code is plaintext in visual form. Nearby people and the scanning app can read it.
 - **Downloaded-file secrecy:** Bulk exports are unencrypted plaintext and may remain in download history, backups, or synced folders.
-- **Universal crack time:** The meter assumes an average search at 100 billion guesses/second. Actual rates depend heavily on the target's hash, KDF, rate limits, and attacker.
+- **Guessing time.** Strength labels use the expected average search time for a uniform choice at an illustrative 100 billion guesses per second. For an entropy of H bits, the estimate in seconds is `2^(H-1) / 10^11`. The actual rate depends on the target’s password hashing method, rate limits and hardware. The app shows bits and a strength label.
 
 For sensitive use, prefer a trusted local file or HTTPS deployment, a clean browser profile, and a password manager that can generate and store credentials directly.
 
@@ -393,7 +395,7 @@ These GitHub settings are external to Git and must be configured separately; com
 
 **Source layout changes in v2.4.0:** browser files now live in `public/`, the CLI is `cli/vault.cjs`, and Docker builds use `docker build -f deploy/Dockerfile .`. Root `docker compose up -d` and the LXC updater commands stay the same. Installed LXC and container web addresses are unchanged. The browser app still runs without an npm install or build step.
 
-To build a release locally, run `python3 -I scripts/build-release.py --version 2.5.0 --commit FULL_40_CHARACTER_COMMIT_SHA --output dist/v2.5.0` from a clean checkout of that commit. Version declarations must agree. The read-only release workflow validates the revision and prepares the archive, checksums, and manifest. The owner publishes them explicitly. [Release guide](docs/RELEASING.md) · [Changelog](docs/CHANGELOG.md)
+To build a release locally, run `python3 -I scripts/build-release.py --version 2.5.1 --commit FULL_40_CHARACTER_COMMIT_SHA --output dist/v2.5.1` from a clean checkout of that commit. Version declarations must agree. The read-only release workflow validates the revision and prepares the archive, checksums, and manifest. The owner publishes them explicitly. [Release guide](docs/RELEASING.md) · [Changelog](docs/CHANGELOG.md)
 
 See [third-party notices](public/THIRD_PARTY_NOTICES.md) for source, digest, and license information for vendored assets, and [SECURITY.md](SECURITY.md) for vulnerability reporting.
 

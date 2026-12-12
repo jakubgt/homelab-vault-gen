@@ -495,6 +495,14 @@
         return settings;
     }
 
+    // Portable profiles intentionally omit the working pattern. If the public
+    // example would exceed a strict limit, ask for a template on the new device.
+    function needsPatternTemplate(profile) {
+        const options = profile?.options;
+        return profile?.mode === 'pattern' && Number.isInteger(options?.maxLength) &&
+            !Object.hasOwn(options, 'template') && options.maxLength < parsePattern(DEFAULT_PATTERN).totalLength;
+    }
+
     function normalizeGenerationProfile(profile) {
         requireProfileKeys(profile, ['version', 'mode', 'options'], 'Profile');
         if (profile.version !== 1) throw new RangeError('Unsupported generation profile version.');
@@ -700,7 +708,10 @@
                 return group.indices[randomInt(group.indices.length)];
             };
         }
-        return { wordListSize, wordBits: Math.log2(Number(total)), minLength, maxLength: maxBudget + fixedLength,
+        // A word is eligible if every other slot can still use a shortest word.
+        const eligibleWords = groups.reduce((size, group) =>
+            size + (weight(count, budget, group) > 0n ? group.indices.length : 0), 0);
+        return { wordListSize: eligibleWords, wordBits: Math.log2(Number(total)), minLength, maxLength: maxBudget + fixedLength,
             constrained: true, makePicker };
     }
 
@@ -784,6 +795,7 @@
         generateUsernameBytes,
         getPasswordProfileCharsets,
         getSecureRandomInt,
+        needsPatternTemplate,
         normalizeGenerationProfile,
         normalizeSymbolPool,
         parsePattern,

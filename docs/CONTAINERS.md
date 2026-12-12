@@ -16,7 +16,7 @@ Open `http://127.0.0.1:8080`. Use trusted HTTPS through a reverse proxy for acce
 Images are a separate, manual owner publication step after the matching immutable GitHub release. Adding this Dockerfile does not publish an image. Once the owner has published a version, copy `deploy/docker-compose.image.yml` to a deployment directory and set `VAULT_IMAGE` to the reported reference. Run these commands from that directory:
 
 ```bash
-export VAULT_IMAGE=ghcr.io/jakubgt/homelab-vault-gen:v2.4.0
+export VAULT_IMAGE=ghcr.io/jakubgt/homelab-vault-gen:v2.5.1
 docker compose -f docker-compose.image.yml pull
 docker compose -f docker-compose.image.yml up -d
 ```
@@ -27,20 +27,28 @@ The owner must make the GHCR package public once in its package settings for ano
 
 ## Owner publication
 
-Use a reviewed, clean checkout of current protected `main`, GitHub CLI authenticated as `jakubgt`, and Docker Buildx with a builder capable of Linux AMD64 and ARM64. Docker must already be authenticated to GHCR with package write permission. This helper does not create tokens or change registry permissions.
+Use a clean checkout of the exact released commit, GitHub CLI authenticated as `jakubgt`, and Docker Buildx with a builder capable of Linux AMD64 and ARM64. Docker must already be authenticated to GHCR with package write permission. The helper uses your existing credentials.
 
-1. Follow [the release guide](RELEASING.md) to publish the tested immutable GitHub release first.
-2. Review the official base image's multi-platform index and select its SHA-256 digest. The local Dockerfile has a versioned development default; actual publication requires a digest pin.
-3. Run the helper without `--push` to build a local OCI archive beside the source checkout, keeping the checkout clean. Use the full reviewed main commit and actual base digest:
+1. Follow [the release guide](RELEASING.md) to publish the tested immutable GitHub release first. Review the release tag and full commit SHA.
+2. If `main` has advanced, use a full clone and fetch the current history. Starting with v2.5.1, the image helper accepts a detached checkout of the exact release on the first-parent history of protected `main`. For example, after confirming that your checkout is clean, run these commands for v2.5.1 and compare the printed SHA with the reviewed release commit.
 
 ```bash
-python3 -I scripts/publish-container.py --version 2.4.0 \
+git fetch origin main --tags
+git switch --detach v2.5.1
+git rev-parse HEAD
+```
+
+3. Review the official base image's multi-platform index and select its SHA-256 digest. The local Dockerfile has a versioned development default. Publication requires a digest pin.
+4. Run the helper without `--push` to build a local OCI archive beside the source checkout, keeping the checkout clean. Use the full reviewed release commit and actual base digest.
+
+```bash
+python3 -I scripts/publish-container.py --version 2.5.1 \
   --commit FULL_40_CHARACTER_COMMIT_SHA \
   --base-image nginxinc/nginx-unprivileged@sha256:REVIEWED_64_CHARACTER_DIGEST
 ```
 
-4. Review the build and run that same command with `--push` when ready to publish. Remove or move the local `.oci.tar` archive before another local build; the helper never overwrites one.
+5. Review the build and run that same command with `--push` when ready to publish. Move the local `.oci.tar` archive before another local build. If you checked out the tag, return with `git switch main` after publication.
 
-The helper verifies the owner identity, repository origin, clean checkout, current protected main commit, successful complete CI, release tag rules, published immutable release, and matching release-asset digests. It builds an explicit context from that commit, checks both platform variants in the pinned base, and refuses existing publication tags. Registry authentication/transport errors fail closed. It emits Buildx provenance and SBOM attestations and reports the resulting digest.
+The helper checks the owner, repository origin, clean checkout, protected branch history, successful CI for the exact release SHA, tag rules, stable immutable release, and release-asset digests. It starts the ancestry check at the protected tip reported by GitHub. If a new commit has arrived, fetch the latest history and retry. The helper builds an explicit context from the release commit, checks both platform variants in the pinned base, and refuses existing publication tags. Registry authentication and transport errors stop publication. Buildx emits provenance and SBOM attestations and reports the resulting digest.
 
 This does not guarantee byte-identical rebuilt images: build tooling and attestations can vary. Registry tags also have no compare-and-swap operation; do not run concurrent publishing commands or manually push the same tags. A failed push can leave a tag partially published. Inspect it and retain the first published digest instead of deleting or replacing tags to force a retry. CI validates image build and runtime with read-only repository permissions; it never publishes to GHCR.
