@@ -9,7 +9,7 @@ const core = require('../public/core.js');
 const HELP = `Homelab Vault — dependency-free local credential generation (Node.js 22+)
 
 Usage: node cli/vault.cjs [password|passphrase|username|pattern|raw] [options]
-       node cli/vault.cjs --profile FILE [--count N]
+       node cli/vault.cjs --profile FILE [--count N] [--template-stdin]
 
 Common:     --count N          1–1000 results, one exact value per line (default 1)
             --profile FILE     Use a version 1 generation profile exported by the browser
@@ -23,7 +23,7 @@ Username:   --words N          1–10 EFF words (default 2)
             --lowercase        Lowercase words
             --separator CHAR   One of - _ . or empty (default empty)
 Pattern:    --template VALUE   Printable-ASCII generation template, max 512 characters
-            --template-stdin   Read that template from stdin instead
+            --template-stdin   Read a template from stdin, also for a Pattern profile without one
 Raw:        --bytes N          32 or 64 random bytes (default 32)
             --encoding FORMAT  hex, base64, or base64url (default hex)
 Other:      --help             Show this help
@@ -62,7 +62,8 @@ function parse(argv) {
     const seen = new Set();
     while (input.length) {
         const flag = input.shift();
-        if (flag !== '--count' && flag !== '--profile' && !allowed[mode].includes(flag)) fail('Unknown option for this mode. Use --help for usage.');
+        const profileInput = !hasMode && flag === '--template-stdin' && argv.includes('--profile');
+        if (flag !== '--count' && flag !== '--profile' && !profileInput && !allowed[mode].includes(flag)) fail('Unknown option for this mode. Use --help for usage.');
         if (seen.has(flag)) fail('Duplicate options are not allowed.');
         seen.add(flag);
         if (flags.has(flag)) options[flag.slice(2)] = true;
@@ -73,8 +74,8 @@ function parse(argv) {
     }
     options.count = integer(String(options.count), '--count', 1, 1000);
     if (seen.has('--profile')) {
-        if (hasMode || [...seen].some(flag => flag !== '--profile' && flag !== '--count')) {
-            fail('--profile can be combined only with --count.');
+        if (hasMode || [...seen].some(flag => !['--profile', '--count', '--template-stdin'].includes(flag))) {
+            fail('--profile accepts only --count and, for a missing pattern, --template-stdin.');
         }
         if (!options.profile) fail('--profile requires a file path.');
         return options;
@@ -93,7 +94,7 @@ function parse(argv) {
         if (![32, 64].includes(options.bytes)) fail('--bytes must be 32 or 64.');
         options.encoding = options.encoding ?? 'hex';
         if (!['hex', 'base64', 'base64url'].includes(options.encoding)) fail('--encoding must be hex, base64, or base64url.');
-    } else if (Boolean(options.template) === Boolean(options['template-stdin'])) {
+    } else if (seen.has('--template') === seen.has('--template-stdin') || options.template === '') {
         fail('Pattern mode requires exactly one of --template or --template-stdin.');
     }
     return options;
@@ -163,8 +164,7 @@ function optionsProfile(options) {
     return profile;
 }
 
-function generator(options) {
-    const input = options.profile ? readProfile(options.profile) : optionsProfile(options);
+function generator(options, input) {
     try {
         const profile = core.normalizeGenerationProfile(input);
         const words = ['passphrase', 'username'].includes(profile.mode) ? loadWords() : undefined;
@@ -187,8 +187,17 @@ async function main(argv, stdin = process.stdin, stdout = process.stdout) {
         return;
     }
     if (!globalThis.crypto || typeof globalThis.crypto.getRandomValues !== 'function') fail('Node.js 22 or newer with Web Crypto support is required.');
-    if (options['template-stdin']) options.template = await readTemplate(stdin);
-    const generate = generator(options);
+    const input = options.profile ? readProfile(options.profile) : optionsProfile(options);
+    if (options['template-stdin']) {
+        if (options.profile && (input?.mode !== 'pattern' || !input.options ||
+                typeof input.options !== 'object' || Array.isArray(input.options) || Object.hasOwn(input.options, 'template'))) {
+            fail('Only a Pattern profile without a template accepts --template-stdin.');
+        }
+        input.options.template = await readTemplate(stdin);
+    } else if (core.needsPatternTemplate(input)) {
+        fail('This profile needs a shorter pattern. Provide it with --template-stdin.');
+    }
+    const generate = generator(options, input);
     let total = 0;
     for (let index = 0; index < options.count; index++) {
         const bytes = generate();

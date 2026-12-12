@@ -183,7 +183,7 @@ def build_release(root, version, commit, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Release version, for example 2.4.0")
+    parser.add_argument("--version", required=True, help="Release version, for example 2.5.1")
     parser.add_argument("--commit", required=True, help="Full 40-character Git commit SHA")
     parser.add_argument("--output", required=True, type=Path, help="Directory for release artifacts")
     args = parser.parse_args(argv)

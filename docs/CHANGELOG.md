@@ -1,3 +1,23 @@
+# v2.5.1 — Preset privacy, reliable copying and safer LXC upgrades
+
+## App and CLI
+
+- Remove stray pattern drafts from older non-Pattern presets. Keep deliberately saved Pattern templates and refresh preset lists across tabs to prevent a second tab from restoring cleared presets.
+- Preserve the exact spaces in a credential when selecting it by hand. Display dense QR codes at whole-pixel sizes with a white border on narrow screens.
+- Keep numeric password requirements consistent when saving and reloading. Ignore unfinished imports after **Clear now** or a newer result.
+- Export short Pattern profiles without including private text. If the example exceeds the saved limit, enter a new pattern on import or use `--profile FILE --template-stdin` in the CLI. Conflicting template sources are rejected.
+- Show the eligible passphrase word count under strict limits. Strength details focus on entropy, with the guessing-time model explained in the README.
+
+## Deployment and downloads
+
+- LXC upgrades stop on an edited or shared Caddyfile. Managed upgrades keep a root-only recovery copy and respect a previously removed certificate download.
+- Validate stable release status before publication and verify the uploaded assets. Container builds can use a verified release on protected main’s first-parent history after newer commits land.
+- Refresh the pinned browser test tools, GitHub Actions and GitHub API version.
+
+For offline use, download the **Homelab Vault ZIP**, its matching **manifest** and **SHA256SUMS** together. Follow the [verification instructions](https://github.com/jakubgt/homelab-vault-gen/blob/v2.5.1/README.md#automatically-verify-a-download). For a managed LXC, run `homelab-vault-update check-update` before `homelab-vault-update`.
+
+---
+
 # v2.5.0 — Portable generation profiles and safer defaults
 
 - Block credential generation on non-loopback HTTP. Trusted HTTPS, loopback, and the offline ZIP remain supported.

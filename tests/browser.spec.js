@@ -132,13 +132,13 @@ test('mobile mode selector supports all modes and stays synchronized with deskto
 test('strength breakdown is keyboard accessible without generating another secret', async ({ page }) => {
     await page.goto('/');
     const secret = await page.locator('#result').textContent();
-    await expect(page.locator('#crack-text')).toBeHidden();
+    await expect(page.locator('#entropy-details-text')).toBeHidden();
     await page.locator('#strength-details > summary').focus();
     await page.keyboard.press('Enter');
-    await expect(page.locator('#crack-text')).toBeVisible();
+    await expect(page.locator('#entropy-details-text')).toBeVisible();
     await expect(page.locator('#pool-info')).toContainText('Character pool');
     await page.keyboard.press('Space');
-    await expect(page.locator('#crack-text')).toBeHidden();
+    await expect(page.locator('#entropy-details-text')).toBeHidden();
     await expect(page.locator('#result')).toHaveText(secret);
 });
 
@@ -520,10 +520,24 @@ test('TXT bulk download preserves numeric credentials exactly', async ({ page })
 });
 
 test('the current TXT download preserves displayed bytes without generating another credential', async ({ page }) => {
+    await installClipboard(page);
     await page.goto('/');
-    await pattern(page, ' 0000-[A-Z]{16} ');
+    await page.setViewportSize({ width: 320, height: 780 });
+    await pattern(page, '  0000  [A-Z]{64}  ');
     const secret = await page.locator('#result').textContent();
-    expect(secret).toMatch(/^ 0000-[A-Z]{16} $/);
+    expect(secret).toHaveLength(74);
+    const selected = await page.locator('#result').evaluate((result) => {
+        const range = document.createRange();
+        range.selectNodeContents(result);
+        const selection = getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return selection.toString();
+    });
+    expect(selected).toBe(secret);
+    await page.locator('#copy-btn').click();
+    expect(await page.evaluate(() => window.__vaultTestCopies[0].value)).toBe(secret);
+    expect(secret).toMatch(/^  0000  [A-Z]{64}  $/);
     await openDetails(page, '.export-panel');
     const current = page.getByRole('button', { name: 'Download this credential (.txt)' });
     const file = page.waitForEvent('download');
@@ -640,6 +654,7 @@ test('QR has four modules of white margin in the dark theme', async ({ page }) =
 test('lowercase username option produces only lowercase words and digits', async ({ page }) => {
     await page.goto('/');
     await page.locator('#tab-user').click();
+    await expect(page.locator('#metrics-container')).toBeHidden();
     await page.locator('#opt-user-lower').check();
     await expect(page.locator('#result')).toHaveText(/^[a-z0-9-]+$/);
     await page.reload();
@@ -721,6 +736,31 @@ test('portable profiles round trip generation rules without credential or patter
     await expect(page.locator('#profile-import-btn')).toBeDisabled();
 });
 
+test('a short Pattern profile keeps the limit and prompts for a new private template', async ({ page }) => {
+    await page.goto('/');
+    await pattern(page, '[0-9]{6}');
+    await openDetails(page, '#privacy-options');
+    await page.locator('#target-max-length').fill('6');
+    await page.locator('#target-strict-length').check();
+    await openDetails(page, '#advanced-generation');
+    const pending = page.waitForEvent('download');
+    await page.locator('#profile-export-btn').click();
+    const file = await downloadText(await pending);
+    expect(JSON.parse(file)).toEqual({ version: 1, mode: 'pattern', options: { maxLength: 6 } });
+    await chooseMode(page, 'pwd');
+    await page.locator('#profile-import-file').setInputFiles({
+        name: 'pattern.json', mimeType: 'application/json', buffer: Buffer.from(file)
+    });
+    await expect(page.locator('#pattern-input')).toBeFocused();
+    await expect(page.locator('#pattern-input')).toHaveValue('');
+    await expect(page.locator('#result')).toBeEmpty();
+    await expect(page.locator('#target-strict-length')).toBeChecked();
+    await page.locator('#pattern-input').fill('[A-Z]{7}');
+    await expect(page.locator('#generation-error')).toBeVisible();
+    await page.locator('#pattern-input').fill('[A-Z]{6}');
+    await expect(page.locator('#result')).toHaveText(/^[A-Z]{6}$/);
+});
+
 test('passphrase range and entropy reflect the short-word and strict-length settings', async ({ page }) => {
     await page.goto('/');
     await chooseMode(page, 'pass');
@@ -728,7 +768,7 @@ test('passphrase range and entropy reflect the short-word and strict-length sett
     await expect(range).toContainText(/\b23\D+59\b/);
     await openDetails(page, '#strength-details');
     await expect(page.locator('#entropy-details-text')).toContainText(/77\.5[45]/);
-    await expect(page.locator('#crack-text')).toContainText(/100 billion guesses per second/i);
+    await expect(page.locator('#strength-details')).not.toContainText(/crack time|guesses per second/i);
     await openDetails(page, '#advanced-generation');
     await page.locator('#pass-max-word-length').fill('4');
     await page.locator('#pass-max-word-length').blur();
@@ -742,6 +782,9 @@ test('passphrase range and entropy reflect the short-word and strict-length sett
     await page.locator('#target-strict-length').check();
     await expect(range).toContainText(/\b23\D+32\b/);
     await expect(page.locator('#result')).toHaveText(/^.{23,32}$/);
+    await page.locator('#target-max-length').fill('23');
+    await page.locator('#target-max-length').blur();
+    await expect(page.locator('#pool-info')).toContainText('82 eligible words');
 });
 
 test('saved presets are independent snapshots and survive a reload', async ({ page }) => {
@@ -889,6 +932,39 @@ test('install manifest stays local and its advertised icons have the correct dim
     expect(registrations).toEqual([]);
 });
 
+for (const density of [1, 2]) {
+    test.describe(`Rendered QR at ${density}x`, () => {
+        test.use({ deviceScaleFactor: density });
+        test('dense QR screenshots decode after resizing to narrow screens', async ({ page, context }) => {
+            const reader = await context.newPage();
+            await reader.addScriptTag({ path: require.resolve('jsqr') });
+            await page.goto('/');
+            await pattern(page, '[A-Za-z0-9]{1000}');
+            const secret = await page.locator('#result').textContent();
+            await page.locator('#qr-btn').click();
+            const qr = page.locator('#qr-container');
+            for (const width of [320, 390]) {
+                await page.setViewportSize({ width, height: 780 });
+                const png = await qr.screenshot({ animations: 'disabled' });
+                const scanned = await reader.evaluate(async (encoded) => {
+                    const image = new Image();
+                    image.src = 'data:image/png;base64,' + encoded;
+                    await image.decode();
+                    const canvas = document.createElement('canvas');
+                    canvas.width = image.width;
+                    canvas.height = image.height;
+                    const ctx = canvas.getContext('2d');
+                    ctx.drawImage(image, 0, 0);
+                    const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    return window.jsQR(data, width, height)?.data;
+                }, png.toString('base64'));
+                expect(scanned).toBe(secret);
+            }
+            await reader.close();
+        });
+    });
+}
+
 test('320px layout contains an expanded QR for a 1000-character credential', async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 780 });
     await page.goto('/');
@@ -985,4 +1061,148 @@ test('local file works with network offline for generation and QR rendering', as
     await expect(page.locator('#connection-info')).toHaveText('Connection: local file');
     await expect(page.locator('#delivery-warning')).toBeHidden();
     expect(networkAttempts).toEqual([]);
+});
+
+test('legacy drafts are removed only from non-Pattern presets even if migration writes fail', async ({ page }) => {
+    const presets = [
+        { name: 'Old password', settings: { mode: 'pwd', patternStr: 'UNSAVED-DRAFT', passwordMinimums: { minNums: '1e1' } } },
+        { name: 'Named Pattern', settings: { mode: 'pattern', patternStr: 'INTENTIONAL-[0-9]{4}' } },
+    ];
+    await page.goto('/');
+    const seed = () => page.evaluate((items) => localStorage.setItem('vault_profiles', JSON.stringify(items)), presets);
+    await seed();
+    await page.reload();
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('vault_profiles')));
+    expect(stored[0].settings).not.toHaveProperty('patternStr');
+    expect(stored[1]).toEqual(presets[1]);
+    await page.reload();
+    await page.locator('#profile-select').selectOption('saved:0');
+    await expect(page.locator('#password-min-nums')).toHaveValue('10');
+    await chooseMode(page, 'pattern');
+    await expect(page.locator('#pattern-input')).not.toHaveValue('UNSAVED-DRAFT');
+    await page.locator('#profile-select').selectOption('saved:1');
+    await expect(page.locator('#pattern-input')).toHaveValue('INTENTIONAL-[0-9]{4}');
+
+    await seed();
+    await page.addInitScript(() => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+            if (key === 'vault_profiles') throw new DOMException('Write blocked', 'QuotaExceededError');
+            return setItem.call(this, key, value);
+        };
+    });
+    await page.reload();
+    await page.locator('#profile-select').selectOption('saved:0');
+    await chooseMode(page, 'pattern');
+    await expect(page.locator('#pattern-input')).not.toHaveValue('UNSAVED-DRAFT');
+    await expect(page.locator('#saved-profiles option')).toHaveCount(2);
+});
+
+test('clearing presets in Paranoid Mode survives a save from another open tab', async ({ page, context }) => {
+    await page.goto('/');
+    await page.evaluate(() => localStorage.setItem('other-app', 'untouched'));
+    await pattern(page, 'LOCAL-ONLY-[0-9]{4}');
+    await openDetails(page, '#advanced-generation');
+    await page.locator('#profile-name').fill('Private template');
+    await page.locator('#profile-save-btn').click();
+    const other = await context.newPage();
+    await other.goto('/');
+    await expect(other.locator('#saved-profiles option')).toHaveCount(1);
+    await page.locator('#opt-paranoid').check();
+    await expect(other.locator('#saved-profiles option')).toHaveCount(0);
+    await other.locator('#profile-select').selectOption('balanced');
+    await openDetails(other, '#advanced-generation');
+    await other.locator('#profile-name').fill('Fresh password');
+    await other.locator('#profile-save-btn').click();
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('vault_profiles')));
+    expect(stored.map(({ name }) => name)).toEqual(['Fresh password']);
+    expect(JSON.stringify(stored)).not.toContain('LOCAL-ONLY');
+    expect(await page.evaluate(() => localStorage.getItem('other-app'))).toBe('untouched');
+    await expect(page.locator('#saved-profiles option')).toHaveCount(0);
+    await other.close();
+});
+
+test('preset changes recheck storage before saving or deleting with a stale menu', async ({ page }) => {
+    await page.goto('/');
+    await openDetails(page, '#advanced-generation');
+    const save = async (name) => {
+        await page.locator('#profile-name').fill(name);
+        await page.locator('#profile-save-btn').click();
+    };
+    await save('Old');
+    // Same-tab writes deliberately omit the storage event, as if delivery to a suspended tab were delayed.
+    await page.evaluate(() => localStorage.removeItem('vault_profiles'));
+    await save('Fresh');
+    await expect(page.locator('#saved-profiles option')).toHaveText(['Fresh']);
+    await page.evaluate(() => {
+        const profiles = JSON.parse(localStorage.getItem('vault_profiles'));
+        profiles.unshift({ name: 'Added elsewhere', settings: { mode: 'raw' } });
+        localStorage.setItem('vault_profiles', JSON.stringify(profiles));
+    });
+    await page.locator('#profile-delete-btn').click();
+    await expect(page.locator('#saved-profiles option')).toHaveText(['Added elsewhere']);
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('vault_profiles')).map((p) => p.name))).toEqual(['Added elsewhere']);
+});
+
+test('password minimums round trip as integers, keeping Auto and zero distinct', async ({ page }) => {
+    await page.goto('/');
+    await openDetails(page, '#advanced-generation');
+    const minimum = page.locator('#password-min-nums');
+    const savedMinimums = () => page.evaluate(() => JSON.parse(localStorage.getItem('vault_settings')).passwordMinimums);
+    await minimum.fill('1e1');
+    await page.locator('#password-min-upper').fill('0');
+    await page.locator('#profile-name').fill('Ten digits');
+    await page.locator('#profile-save-btn').click();
+    expect(await savedMinimums()).toEqual({ minNums: 10, minUpper: 0 });
+    await page.reload();
+    await openDetails(page, '#advanced-generation');
+    await expect(minimum).toHaveValue('10');
+    await expect(page.locator('#password-min-upper')).toHaveValue('0');
+    await expect(page.locator('#password-min-lower')).toHaveValue('');
+    await minimum.fill('');
+    expect(await savedMinimums()).toEqual({ minUpper: 0 });
+    await page.locator('#profile-select').selectOption('saved:0');
+    await expect(minimum).toHaveValue('10');
+    expect((await page.locator('#result').textContent()).match(/\d/g).length).toBeGreaterThanOrEqual(10);
+    for (const invalid of ['-2', '2.5', '129']) {
+        await minimum.fill(invalid);
+        await expect(page.locator('#generation-error')).toBeVisible();
+        await page.locator('#profile-save-btn').click();
+        expect(await savedMinimums()).toEqual({ minNums: 10, minUpper: 0 });
+    }
+    await page.reload();
+    await page.locator('#profile-select').selectOption('saved:0');
+    await expect(minimum).toHaveValue('10');
+});
+
+test('a late profile read cannot undo Clear now or a newer preset', async ({ page }) => {
+    await page.goto('/');
+    await page.evaluate(() => {
+        File.prototype.text = function () {
+            return new Promise((resolve) => {
+                window.finishProfileRead = () => resolve(JSON.stringify({ version: 1, mode: 'password', options: { length: 32 } }));
+            });
+        };
+    });
+    const start = () => page.locator('#profile-import-file').setInputFiles({
+        name: 'delayed.json', mimeType: 'application/json', buffer: Buffer.from('{}'),
+    });
+    const finish = () => page.evaluate(async () => {
+        window.finishProfileRead();
+        delete window.finishProfileRead;
+        await Promise.resolve();
+    });
+    await start();
+    await page.locator('#clear-btn').click();
+    await finish();
+    await expect(page.locator('#result')).toBeEmpty();
+    await expect(page.locator('#length-num')).toHaveValue('24');
+    expect(await page.evaluate(() => localStorage.getItem('vault_settings'))).toBeNull();
+    await start();
+    await page.locator('#profile-select').selectOption('pin');
+    const pin = await page.locator('#result').textContent();
+    await finish();
+    await expect(page.locator('#result')).toHaveText(pin);
+    await expect(page.locator('#length-num')).toHaveValue('6');
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('vault_settings')).lengths.pwd)).toBe(6);
 });

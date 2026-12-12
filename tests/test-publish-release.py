@@ -25,6 +25,14 @@ COMMIT = "a" * 40
 OTHER = "b" * 40
 TAG = "v" + VERSION
 PREFIX = "repos/" + publisher.REPOSITORY
+NOTES = f"# {TAG} — Reviewed release notes\n\n## App\n\n- Updated the app."
+
+
+def archive_bytes(changelog):
+    zipped = io.BytesIO()
+    with zipfile.ZipFile(zipped, "w") as archive:
+        archive.writestr("docs/CHANGELOG.md", changelog)
+    return zipped.getvalue()
 
 
 def asset(name, content):
@@ -120,10 +128,8 @@ class PublisherTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.artifacts = Path(self.temporary.name)
-        zipped = io.BytesIO()
-        with zipfile.ZipFile(zipped, "w") as archive:
-            archive.writestr("docs/CHANGELOG.md", "Reviewed release notes\n")
-        self.expected = {f"homelab-vault-gen-{TAG}.zip": zipped.getvalue(),
+        changelog = f"# v2.5.0 — Other section\n\nUnrelated.\n\n---\n\n{NOTES}\n\n---\n\n# v2.3.0 — Older section\n\nEarlier changes.\n"
+        self.expected = {f"homelab-vault-gen-{TAG}.zip": archive_bytes(changelog),
                          f"homelab-vault-gen-{TAG}.manifest.json": b'{"version":"2.4.0"}\n', "SHA256SUMS": b"verified sums\n"}
         for name, content in self.expected.items():
             (self.artifacts / name).write_bytes(content)
@@ -135,7 +141,7 @@ class PublisherTests(unittest.TestCase):
 
     def draft(self, **changes):
         return {"id": 123, "tag_name": TAG, "target_commitish": COMMIT, "draft": True, "immutable": False,
-                "author": {"login": "jakubgt"}, "assets": [], **changes}
+                "prerelease": False, "author": {"login": "jakubgt"}, "assets": [], **changes}
 
     def test_valid_release_is_drafted_uploaded_then_published_immutable(self):
         result = self.publish()
@@ -143,12 +149,71 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual([call[0] for call in self.client.mutations], ["POST", "POST", "UPLOAD", "PATCH"])
         self.assertEqual(self.client.mutations[0][2], {"ref": f"refs/tags/{TAG}", "sha": COMMIT})
         self.assertTrue(self.client.mutations[1][2]["draft"])
+        self.assertIs(self.client.mutations[1][2]["prerelease"], False)
+        self.assertEqual(self.client.mutations[1][2]["body"],
+                         f"{NOTES}\n\n[Full changelog](https://github.com/{publisher.REPOSITORY}/blob/{TAG}/docs/CHANGELOG.md)")
         self.assertEqual(self.client.mutations[1][2]["target_commitish"], COMMIT)
         self.assertTrue(self.client.release["immutable"])
         self.assertEqual(len([call for call in self.client.calls if call[1].endswith("immutable-releases")]), 3)
 
+    def test_missing_empty_or_duplicate_changelog_section_stops_before_tag_creation(self):
+        for changelog in [f"# {TAG}-rc.1 — Preview\n\nPreliminary notes.", f"# {TAG}\n\n---\n",
+                          f"# {TAG}\n\n---\n\n# v1.0.0\n\nPast changes.", f"{NOTES}\n\n{NOTES}"]:
+            with self.subTest(changelog=changelog):
+                name = f"homelab-vault-gen-{TAG}.zip"
+                self.expected[name] = archive_bytes(changelog)
+                (self.artifacts / name).write_bytes(self.expected[name])
+                with self.assertRaisesRegex(publisher.PolicyError, "CHANGELOG"):
+                    self.publish()
+                self.assertEqual(self.client.mutations, [])
+
+    def test_only_explicit_stable_drafts_or_publications_are_accepted(self):
+        for draft in [True, False]:
+            for field in ["prerelease", "missing-prerelease", "missing-draft"]:
+                with self.subTest(draft=draft, field=field):
+                    self.client = FakeClient(self.expected)
+                    self.client.tag_sha = COMMIT
+                    self.client.release = self.draft(draft=draft, immutable=not draft,
+                                                     assets=[asset(k, v) for k, v in self.expected.items()])
+                    if field.startswith("missing-"):
+                        del self.client.release[field.removeprefix("missing-")]
+                    else:
+                        self.client.release["prerelease"] = True
+                    with self.assertRaisesRegex(publisher.PolicyError, "stable"):
+                        self.publish()
+                    self.assertEqual(self.client.mutations, [])
+
+    def test_prerelease_during_creation_or_before_upload_is_rejected(self):
+        for action in ["POST", "GET"]:
+            with self.subTest(action=action):
+                self.client = FakeClient(self.expected)
+                api = self.client.api
+
+                def changed(method, endpoint, payload=None):
+                    result = api(method, endpoint, payload)
+                    if method == action and endpoint in {PREFIX + "/releases", PREFIX + "/releases/123"}:
+                        result["prerelease"] = True
+                    return result
+
+                with patch.object(self.client, "api", side_effect=changed), self.assertRaisesRegex(publisher.PolicyError, "stable"):
+                    self.publish()
+                self.assertEqual([call[0] for call in self.client.mutations], ["POST", "POST"])
+
+    def test_published_result_must_explicitly_be_stable(self):
+        api = self.client.api
+
+        def changed(method, endpoint, payload=None):
+            result = api(method, endpoint, payload)
+            if method == "PATCH":
+                result["prerelease"] = True
+            return result
+
+        with patch.object(self.client, "api", side_effect=changed), self.assertRaisesRegex(publisher.PolicyError, "stable"):
+            self.publish()
+        self.assertEqual(self.client.mutations[-1][0], "PATCH")
+
     def test_invalid_trust_inputs_stop_before_any_mutation(self):
-        for key, value in [("branch", "attacker-branch"), ("local_sha", OTHER), ("dirty", " M public/app.js"),
+        for key, value in [("branch", ""), ("branch", "attacker-branch"), ("local_sha", OTHER), ("dirty", " M public/app.js"),
                            ("origin", "https://github.com/attacker/fork.git"), ("user", "collaborator"),
                            ("protected", False), ("main_sha", OTHER), ("immutable", False),
                            ("immutable_status", 403), ("immutable_status", 404), ("tag_sha", OTHER), ("tag_status", 403)]:
@@ -226,6 +291,8 @@ class PublisherTests(unittest.TestCase):
     def test_tag_or_main_race_and_disabled_immutability_prevent_publication(self):
         for change in [lambda client: setattr(client, "tag_sha", OTHER), lambda client: setattr(client, "main_sha", OTHER),
                        lambda client: setattr(client, "immutable", False),
+                       lambda client: client.release.update(prerelease=True),
+                       lambda client: client.release.pop("prerelease"),
                        lambda client: client.release["assets"][0].update(digest="sha256:" + "0" * 64)]:
             self.client = FakeClient(self.expected)
             self.client.after_upload = change

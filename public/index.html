@@ -85,7 +85,6 @@
                 <summary>Details</summary>
                 <div class="strength-breakdown">
                     <p id="entropy-details-text" class="pool-info"></p>
-                    <p id="crack-text"></p>
                     <p id="pool-info" class="pool-info"></p>
                 </div>
             </details>
@@ -269,7 +268,7 @@
                         <p class="opt-desc no-indent">Named presets are stored on this device. Enabling Paranoid mode removes them.</p>
                         <div class="profile-file-actions" role="group" aria-labelledby="portable-profiles-heading">
                             <h3 id="portable-profiles-heading">Portable profiles</h3>
-                            <p class="opt-desc no-indent">JSON profiles carry generation rules between this app and the CLI. The app leaves credentials and pattern text out of exports.</p>
+                            <p class="opt-desc no-indent">JSON profiles share rules with the CLI. Exports omit credentials and pattern text. If your limit is too short for the sample pattern, enter a new pattern after importing.</p>
                             <div class="setting-row file-actions">
                                 <button id="profile-export-btn" class="secondary-btn bulk-btn" type="button" disabled>Export profile</button>
                                 <button id="profile-import-btn" class="secondary-btn bulk-btn" type="button" disabled>Import profile</button>
